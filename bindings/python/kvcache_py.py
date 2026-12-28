@@ -104,6 +104,8 @@ class KVCacheClient:
         p2p_bind_host: Optional[str] = None,
         p2p_bind_port: int = 0,
         cluster_lease_ttl_ms: int = 15000,
+        dsl: Optional[str] = None,
+        use_env: bool = False,
         lib_path: Optional[Path] = None,
     ):
         self._lib = ctypes.CDLL(str(lib_path or _default_lib_path()))
@@ -126,6 +128,24 @@ class KVCacheClient:
             ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t
         ]
         self._lib.kvcache_c_export_prometheus.restype = ctypes.c_size_t
+        self._lib.kvcache_c_open.argtypes = [
+            ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)
+        ]
+        self._lib.kvcache_c_put_str.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t
+        ]
+        self._lib.kvcache_c_get_str.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_int)
+        ]
+
+        self._handle = ctypes.c_void_p()
+        if dsl is not None or use_env:
+            dsl_bytes = dsl.encode() if dsl else None
+            rc = self._lib.kvcache_c_open(dsl_bytes, ctypes.byref(self._handle))
+            if rc != 0:
+                raise RuntimeError(f"kvcache_c_open failed with code {rc}")
+            return
 
         self._cfg = KVCacheConfig()
         self._lib.kvcache_c_default_config(ctypes.byref(self._cfg))
@@ -155,7 +175,6 @@ class KVCacheClient:
         self._cfg.p2p_bind_port = p2p_bind_port
         self._cfg.cluster_lease_ttl_ms = cluster_lease_ttl_ms
 
-        self._handle = ctypes.c_void_p()
         rc = self._lib.kvcache_c_create(ctypes.byref(self._cfg), ctypes.byref(self._handle))
         if rc != 0:
             raise RuntimeError(f"kvcache_c_create failed with code {rc}")
@@ -266,3 +285,35 @@ class KVCacheClient:
         buf = ctypes.create_string_buffer(16384)
         n = self._lib.kvcache_c_export_prometheus(self._handle, buf, 16384)
         return buf.raw[:n].decode("utf-8")
+
+    def put_str(self, key: str, data: bytes) -> None:
+        rc = self._lib.kvcache_c_put_str(self._handle, key.encode(), data, len(data))
+        if rc != 0:
+            raise RuntimeError(f"kvcache_c_put_str failed with code {rc}")
+
+    def get_str(self, key: str, buf_size: int = 4 * 1024 * 1024) -> Tuple[Optional[bytes], int]:
+        buf = ctypes.create_string_buffer(buf_size)
+        length = ctypes.c_size_t(buf_size)
+        tier = ctypes.c_int(0)
+        rc = self._lib.kvcache_c_get_str(
+            self._handle, key.encode(), buf, ctypes.byref(length), ctypes.byref(tier)
+        )
+        if rc == 1:
+            return None, 0
+        if rc != 0:
+            raise RuntimeError(f"kvcache_c_get_str failed with code {rc}")
+        return buf.raw[: length.value], tier.value
+
+    def __setitem__(self, key: str, data: bytes) -> None:
+        self.put_str(key, data)
+
+    def __getitem__(self, key: str) -> bytes:
+        val, _ = self.get_str(key)
+        if val is None:
+            raise KeyError(key)
+        return val
+
+
+def open_client(dsl: Optional[str] = None, lib_path: Optional[Path] = None) -> KVCacheClient:
+    """Turnkey 1-line opener: open_client('memory=auto:20%;disks=/tmp/nvme') or open_client() from env."""
+    return KVCacheClient(dsl=dsl, use_env=(dsl is None), lib_path=lib_path)

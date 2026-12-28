@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bindings" / "python"))
 
-from kvcache_py import KVCacheClient  # noqa: E402
+from kvcache_py import KVCacheClient, open_client  # noqa: E402
 from sglang_hicache_backend import SGLangHiCacheBackend  # noqa: E402
 from vllm_connector import VllmKVCacheConnector  # noqa: E402
 
@@ -169,6 +169,16 @@ class TestKVCachePythonE2E(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+    def test_turnkey_open_client_dsl_and_dict_api(self):
+        lib_path = resolve_lib_path()
+        with tempfile.TemporaryDirectory(prefix="kvcache_py_turnkey_") as tmp:
+            nvme_dir = os.path.join(tmp, "nvme0")
+            dsl = f"memory=auto:5%;disks={nvme_dir};disk_quota=4MiB;remote=memory://16MiB"
+            with open_client(dsl, lib_path=lib_path) as cli:
+                cli["chat:req-1:blk-0"] = b"turnkey_python_kv_bytes" * 64
+                cli.flush(3000)
+                self.assertEqual(cli["chat:req-1:blk-0"], b"turnkey_python_kv_bytes" * 64)
 
 
 if __name__ == "__main__":

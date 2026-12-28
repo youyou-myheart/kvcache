@@ -9,6 +9,7 @@ LIB_SRCS := \
 	src/common/hash.cpp \
 	src/common/circuit_breaker.cpp \
 	src/common/metrics.cpp \
+	src/common/system_info.cpp \
 	src/codec/kv_codec.cpp \
 	src/transfer/transfer_engine.cpp \
 	src/memory/slab_pool.cpp \
@@ -24,7 +25,8 @@ LIB_SRCS := \
 	src/distributed/directory_server.cpp \
 	src/distributed/http_cluster_directory.cpp \
 	src/distributed/p2p_transport.cpp \
-	src/core/kvcache_engine.cpp
+	src/core/kvcache_engine.cpp \
+	src/core/client.cpp
 
 CAPI_SRCS := src/capi/kvcache_c.cpp
 
@@ -48,11 +50,12 @@ FAULT_BIN := $(BUILD_DIR)/kvcache_fault_test
 E2E_BIN := $(BUILD_DIR)/kvcache_e2e_test
 V2_BIN := $(BUILD_DIR)/kvcache_v2_test
 DIST_BIN := $(BUILD_DIR)/kvcache_dist_e2e_test
+GAPS_BIN := $(BUILD_DIR)/kvcache_gaps_test
 BENCH_BIN := $(BUILD_DIR)/kvcache_bench
 
 .PHONY: all test bench clean
 
-all: $(LIB_STATIC) $(LIB_CAPI) $(MASTER_BIN) $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(BENCH_BIN)
+all: $(LIB_STATIC) $(LIB_CAPI) $(MASTER_BIN) $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(BENCH_BIN)
 
 $(BUILD_DIR)/obj/%.o: src/%.cpp
 	@mkdir -p $(dir $@)
@@ -89,16 +92,21 @@ $(DIST_BIN): tests/kvcache_distributed_e2e_test.cpp $(LIB_STATIC) $(CAPI_OBJS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_distributed_e2e_test.cpp $(CAPI_OBJS) $(LIB_STATIC) $(LDFLAGS)
 
+$(GAPS_BIN): tests/kvcache_client_and_gaps_test.cpp $(LIB_STATIC) $(CAPI_OBJS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_client_and_gaps_test.cpp $(CAPI_OBJS) $(LIB_STATIC) $(LDFLAGS)
+
 $(BENCH_BIN): benchmarks/kvcache_bench.cpp $(LIB_STATIC)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ benchmarks/kvcache_bench.cpp $(LIB_STATIC) $(LDFLAGS)
 
-test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN)
+test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN)
 	./$(TEST_BIN)
 	./$(FAULT_BIN)
 	./$(E2E_BIN)
 	./$(V2_BIN)
 	./$(DIST_BIN)
+	./$(GAPS_BIN)
 
 bench: $(BENCH_BIN)
 	./$(BENCH_BIN)

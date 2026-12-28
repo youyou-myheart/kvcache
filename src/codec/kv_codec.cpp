@@ -291,4 +291,72 @@ StatusOr<std::vector<std::byte>> TpLayoutConverter::Reshard(
     return SliceForTpRank(merged.value(), base_layout, dst_tp_size, dst_tp_rank);
 }
 
+StatusOr<std::vector<std::byte>> MlaLayoutConverter::PackCanonical(
+    std::span<const std::byte> shared_latent,
+    const std::vector<std::span<const std::byte>>& aux_tp_shards,
+    const MlaTensorLayout& layout) {
+    if (layout.num_tokens == 0 || layout.latent_dim == 0 || layout.elem_bytes == 0) {
+        return Status::InvalidArgument("invalid MlaTensorLayout");
+    }
+    const std::size_t expected_latent =
+        static_cast<std::size_t>(layout.num_tokens) * layout.latent_dim * layout.elem_bytes;
+    if (shared_latent.size() != expected_latent) {
+        return Status::InvalidArgument("shared_latent byte size mismatch");
+    }
+
+    std::vector<std::byte> merged_aux;
+    if (layout.aux_total_heads > 0) {
+        KvTensorLayout aux_l;
+        aux_l.num_tokens = layout.num_tokens;
+        aux_l.total_kv_heads = layout.aux_total_heads;
+        aux_l.head_dim = layout.aux_head_dim;
+        aux_l.elem_bytes = layout.elem_bytes;
+        auto m = TpLayoutConverter::MergeTpShards(aux_tp_shards, aux_l);
+        if (!m.ok()) return m.status();
+        merged_aux = std::move(m).value();
+    }
+
+    std::vector<std::byte> out(shared_latent.size() + merged_aux.size());
+    std::memcpy(out.data(), shared_latent.data(), shared_latent.size());
+    if (!merged_aux.empty()) {
+        std::memcpy(out.data() + shared_latent.size(), merged_aux.data(), merged_aux.size());
+    }
+    return out;
+}
+
+StatusOr<std::pair<std::vector<std::byte>, std::vector<std::byte>>> MlaLayoutConverter::UnpackForTpRank(
+    std::span<const std::byte> canonical_block,
+    const MlaTensorLayout& layout,
+    std::uint32_t dst_tp_size,
+    std::uint32_t dst_tp_rank) {
+    if (dst_tp_size == 0 || dst_tp_rank >= dst_tp_size) {
+        return Status::InvalidArgument("invalid dst_tp_rank / dst_tp_size");
+    }
+    const std::size_t latent_bytes =
+        static_cast<std::size_t>(layout.num_tokens) * layout.latent_dim * layout.elem_bytes;
+    const std::size_t aux_full_bytes =
+        static_cast<std::size_t>(layout.num_tokens) * layout.aux_total_heads *
+        layout.aux_head_dim * layout.elem_bytes;
+
+    if (canonical_block.size() != latent_bytes + aux_full_bytes) {
+        return Status::InvalidArgument("canonical MLA block size mismatch");
+    }
+
+    std::vector<std::byte> latent(canonical_block.begin(),
+                                  canonical_block.begin() + static_cast<std::ptrdiff_t>(latent_bytes));
+    std::vector<std::byte> aux_slice;
+    if (layout.aux_total_heads > 0) {
+        KvTensorLayout aux_l;
+        aux_l.num_tokens = layout.num_tokens;
+        aux_l.total_kv_heads = layout.aux_total_heads;
+        aux_l.head_dim = layout.aux_head_dim;
+        aux_l.elem_bytes = layout.elem_bytes;
+        auto s = TpLayoutConverter::SliceForTpRank(
+            canonical_block.subspan(latent_bytes), aux_l, dst_tp_size, dst_tp_rank);
+        if (!s.ok()) return s.status();
+        aux_slice = std::move(s).value();
+    }
+    return std::make_pair(std::move(latent), std::move(aux_slice));
+}
+
 }  // namespace kvcache

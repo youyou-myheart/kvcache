@@ -21,6 +21,7 @@ set(KVCACHE_SOURCES
     src/common/hash.cpp
     src/common/circuit_breaker.cpp
     src/common/metrics.cpp
+    src/common/system_info.cpp
     src/codec/kv_codec.cpp
     src/transfer/transfer_engine.cpp
     src/memory/slab_pool.cpp
@@ -37,6 +38,7 @@ set(KVCACHE_SOURCES
     src/distributed/http_cluster_directory.cpp
     src/distributed/p2p_transport.cpp
     src/core/kvcache_engine.cpp
+    src/core/client.cpp
 )
 
 add_library(kvcache STATIC ${KVCACHE_SOURCES})
@@ -104,6 +106,10 @@ if(KVCACHE_BUILD_TESTS)
     add_executable(kvcache_dist_e2e_test tests/kvcache_distributed_e2e_test.cpp)
     target_link_libraries(kvcache_dist_e2e_test PRIVATE kvcache kvcache_c)
     add_test(NAME kvcache_distributed_e2e_test COMMAND kvcache_dist_e2e_test)
+
+    add_executable(kvcache_gaps_test tests/kvcache_client_and_gaps_test.cpp)
+    target_link_libraries(kvcache_gaps_test PRIVATE kvcache kvcache_c)
+    add_test(NAME kvcache_client_and_gaps_test COMMAND kvcache_gaps_test)
 endif()
 
 if(KVCACHE_BUILD_BENCHMARKS)

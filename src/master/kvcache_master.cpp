@@ -49,6 +49,8 @@ int main(int argc, char** argv) {
             cfg.default_lease_ttl_ms = static_cast<std::uint32_t>(std::stoul(arg.substr(15)));
         } else if (arg.rfind("--load-penalty=", 0) == 0) {
             cfg.router_load_penalty_weight = std::stod(arg.substr(15));
+        } else if (arg.rfind("--state-file=", 0) == 0) {
+            cfg.state_file = arg.substr(13);
         }
     }
 

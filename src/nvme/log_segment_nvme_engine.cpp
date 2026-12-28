@@ -9,6 +9,7 @@
 #include <iomanip>
 #include <mutex>
 #include <sstream>
+#include <sys/file.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -88,6 +89,10 @@ public:
         for (auto& seg : segments_) {
             if (seg.fd >= 0) ::close(seg.fd);
         }
+        if (lock_fd_ >= 0) {
+            (void)::flock(lock_fd_, LOCK_UN);
+            ::close(lock_fd_);
+        }
     }
 
     Status Init() {
@@ -95,6 +100,18 @@ public:
         std::error_code ec;
         std::filesystem::create_directories(dir_, ec);
         if (ec) return Status::IoError("failed to create L2 stripe dir: " + ec.message());
+
+        const std::string lock_path = (std::filesystem::path(dir_) / ".kvcache.lock").string();
+        lock_fd_ = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0644);
+        if (lock_fd_ < 0) {
+            return Status::IoError("failed to open L2 lock file: " + lock_path);
+        }
+        if (::flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+            ::close(lock_fd_);
+            lock_fd_ = -1;
+            return Status::ResourceExhausted(
+                "L2 NVMe directory is already exclusively locked by another kvcache instance: " + dir_);
+        }
 
         const std::size_t num_segs = std::max<std::size_t>(max_bytes_ / segment_bytes_, 2);
         segments_.resize(num_segs);
@@ -393,6 +410,7 @@ private:
     bool use_direct_io_;
     bool verify_crc32c_;
     bool recover_on_open_;
+    int lock_fd_ = -1;
 
     mutable std::mutex mu_;
     std::vector<Segment> segments_;

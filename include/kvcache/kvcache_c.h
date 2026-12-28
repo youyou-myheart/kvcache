@@ -49,7 +49,26 @@ void kvcache_c_default_config(kvcache_c_config_t* out_cfg);
 
 // Returns 0 on success, non-zero status code on error.
 int kvcache_c_create(const kvcache_c_config_t* cfg, kvcache_engine_t** out_engine);
+
+// Turnkey one-liner open from DSL string (e.g. "memory=auto:20%;disks=/nvme0/kv")
+// or NULL / "" to load automatically from KVCACHE_* environment variables!
+int kvcache_c_open(const char* dsl_or_null_for_env, kvcache_engine_t** out_engine);
+
 void kvcache_c_destroy(kvcache_engine_t* engine);
+
+// Simple string-key Put/Get (hashes key_str automatically; zero boilerplate for SDKs).
+int kvcache_c_put_str(
+    kvcache_engine_t* engine,
+    const char* key_str,
+    const void* data,
+    size_t len);
+
+int kvcache_c_get_str(
+    kvcache_engine_t* engine,
+    const char* key_str,
+    void* dst_buf,
+    size_t* in_out_len,
+    int* out_tier);
 
 // Computes 32-byte prefix block key from tokens + optional 32-byte parent_key (may be NULL).
 void kvcache_c_compute_prefix_key(

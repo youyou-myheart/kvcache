@@ -4,8 +4,11 @@
 #include <atomic>
 #include <cstring>
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
 #include <mutex>
+#include <sys/file.h>
+#include <unistd.h>
 #include <unordered_map>
 
 namespace kvcache::internal {
@@ -23,6 +26,13 @@ class DirFileNvmeEngine final : public INvmeEngine {
 public:
     explicit DirFileNvmeEngine(const L2Config& cfg) : cfg_(cfg) {}
 
+    ~DirFileNvmeEngine() override {
+        if (lock_fd_ >= 0) {
+            (void)::flock(lock_fd_, LOCK_UN);
+            ::close(lock_fd_);
+        }
+    }
+
     Status Init() {
         if (cfg_.dir_path.empty()) {
             return Status::InvalidArgument("L2 DirFile dir_path is empty");
@@ -31,6 +41,17 @@ public:
         std::filesystem::create_directories(cfg_.dir_path, ec);
         if (ec) {
             return Status::IoError("failed to create L2 dir: " + ec.message());
+        }
+        const std::string lock_path = (std::filesystem::path(cfg_.dir_path) / ".kvcache.lock").string();
+        lock_fd_ = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0644);
+        if (lock_fd_ < 0) {
+            return Status::IoError("failed to open L2 dir lock file: " + lock_path);
+        }
+        if (::flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+            ::close(lock_fd_);
+            lock_fd_ = -1;
+            return Status::ResourceExhausted(
+                "L2 directory is already exclusively locked by another kvcache instance: " + cfg_.dir_path);
         }
         return Status::Ok();
     }
@@ -144,6 +165,7 @@ private:
     }
 
     L2Config cfg_;
+    int lock_fd_ = -1;
     std::atomic<std::uint64_t> tmp_seq_{1};
     std::atomic<std::uint64_t> used_bytes_{0};
     std::atomic<std::uint64_t> entry_count_{0};

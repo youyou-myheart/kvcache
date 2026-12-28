@@ -82,6 +82,7 @@ struct DirectoryServerConfig {
     std::uint16_t bind_port = 0;          // 0 = ephemeral OS-assigned port
     std::uint32_t default_lease_ttl_ms = 15000;
     double router_load_penalty_weight = 4.0;
+    std::string state_file;               // Optional snapshot persistence path across restarts
 };
 
 // Lightweight standalone/embeddable HTTP distributed coordinator server

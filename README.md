@@ -23,6 +23,40 @@
   - **推理引擎零拷贝绑定**：Zero-Copy C ABI、`pybind11` 扩展、[vllm_connector.py](bindings/python/vllm_connector.py)（vLLM V1 KVConnector）与 [sglang_hicache_backend.py](bindings/python/sglang_hicache_backend.py)（SGLang HiCache）。
 - **推理热路径零阻塞与故障熔断**：`BatchPut` 写入 L1 即返回，后台有界队列异步刷盘/上传，队列满支持优雅丢弃（Drop-on-Full），后端异常自动熔断（Circuit Breaker），CRC32C 校验失败自动退化为 Cache Miss。
 
+## 外部 SDK 3 行极简接入（自动接管本机内存与磁盘）
+
+### C++20 极简门面（`kvcache::Client`）
+
+```cpp
+#include "kvcache/client.hpp"
+
+// 1. 一行配置启动：自动探测本机物理内存、用 statvfs 探测磁盘剩余空间、加 flock 防多进程冲突，并自动拉起 P2P 加入集群
+auto client = kvcache::Client::Open({
+    .memory     = "auto:25%",                        // 或 "16GiB"
+    .disks      = {"/nvme0/kvcache", "/nvme1/kv"},   // 自动启用多盘条带 LogSegment + 独占锁
+    .disk_quota = "auto:50%",                        // 默认使用磁盘可用空间的 50%
+    .remote     = "s3://127.0.0.1:9100/kvcache",     // 可选：s3:// 或 fstore://...
+    .master     = "http://10.0.0.1:9200,http://10.0.0.2:9200", // 可选：主备 HA Master + 自动热点多副本扩散
+}).value();
+
+// 也支持单字符串 DSL 或零代码环境变量 KVCACHE_CONFIG 启动：
+// auto client = kvcache::Client::OpenFromEnv().value();
+
+// 2. 直接用业务字符串 Key 读写（无需手动计算 BlockKey 或管理 BufferHandle）
+client->Put("req-42:blk-0", tensor_ptr, tensor_bytes);
+auto bytes = client->Get("req-42:blk-0").value();
+```
+
+### C / Python 一行启动
+
+```python
+from kvcache_py import open_client
+
+with open_client("memory=auto:20%;disks=/tmp/nvme0;remote=memory://256MiB") as cache:
+    cache["session-1:blk-0"] = b"raw_kv_tensor_bytes..."
+    data = cache["session-1:blk-0"]
+```
+
 ## 目录结构
 
 ```text

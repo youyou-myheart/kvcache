@@ -123,6 +123,34 @@ Status PagedTransferEngine::Synchronize() {
     return Status::Ok();
 }
 
+std::future<Status> PagedTransferEngine::GatherAsync(
+    std::vector<PageSlice> src_pages,
+    BufferHandle dst,
+    std::function<void(Status)> on_complete) {
+    return std::async(std::launch::async,
+                      [this, pages = std::move(src_pages), buf = std::move(dst),
+                       cb = std::move(on_complete)]() mutable {
+                          Status s = GatherToBuffer(pages, buf);
+                          if (s.ok()) s = Synchronize();
+                          if (cb) cb(s);
+                          return s;
+                      });
+}
+
+std::future<Status> PagedTransferEngine::ScatterAsync(
+    BufferHandle src,
+    std::vector<PageSlice> dst_pages,
+    std::function<void(Status)> on_complete) {
+    return std::async(std::launch::async,
+                      [this, buf = std::move(src), pages = std::move(dst_pages),
+                       cb = std::move(on_complete)]() {
+                          Status s = ScatterFromBuffer(buf, pages);
+                          if (s.ok()) s = Synchronize();
+                          if (cb) cb(s);
+                          return s;
+                      });
+}
+
 TransferStats PagedTransferEngine::Stats() const noexcept {
     TransferStats s;
     s.gather_ops = gather_ops_.load(std::memory_order_relaxed);

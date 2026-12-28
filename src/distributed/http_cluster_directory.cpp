@@ -1,7 +1,9 @@
 #include "kvcache/distributed.hpp"
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <cstring>
+#include <mutex>
 #include <netdb.h>
 #include <netinet/tcp.h>
 #include <sstream>
@@ -20,8 +22,10 @@ struct ParsedMaster {
     std::string host_header;
 };
 
-bool ParseEndpoint(const std::string& ep, ParsedMaster* out) {
+bool ParseSingleEndpoint(const std::string& ep, ParsedMaster* out) {
     std::string rest = ep;
+    while (!rest.empty() && rest.front() == ' ') rest.erase(rest.begin());
+    while (!rest.empty() && rest.back() == ' ') rest.pop_back();
     if (rest.rfind("http://", 0) == 0) rest = rest.substr(7);
     else if (rest.rfind("https://", 0) == 0) rest = rest.substr(8);
     auto slash = rest.find('/');
@@ -40,11 +44,26 @@ bool ParseEndpoint(const std::string& ep, ParsedMaster* out) {
     return !out->host.empty();
 }
 
+std::vector<ParsedMaster> ParseEndpointList(const std::string& csv) {
+    std::vector<ParsedMaster> list;
+    std::istringstream ss(csv);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        ParsedMaster m;
+        if (ParseSingleEndpoint(item, &m)) list.push_back(std::move(m));
+    }
+    return list;
+}
+
 bool SendAll(int fd, const void* data, std::size_t len) {
     const auto* p = static_cast<const std::uint8_t*>(data);
     std::size_t done = 0;
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
     while (done < len) {
-        const ssize_t n = ::send(fd, p + done, len - done, 0);
+        const ssize_t n = ::send(fd, p + done, len - done, flags);
         if (n <= 0) return false;
         done += static_cast<std::size_t>(n);
     }
@@ -55,80 +74,6 @@ struct HttpReply {
     int status_code = 0;
     std::string body;
 };
-
-StatusOr<HttpReply> HttpPost(const ParsedMaster& ep,
-                             const std::string& uri,
-                             const std::string& body,
-                             std::uint32_t timeout_ms) {
-    struct addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo* res = nullptr;
-    const std::string port_str = std::to_string(ep.port);
-    if (::getaddrinfo(ep.host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
-        return Status::Unavailable("failed to resolve kvcache-master host: " + ep.host);
-    }
-
-    int fd = -1;
-    for (auto* p = res; p != nullptr; p = p->ai_next) {
-        fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-        if (fd < 0) continue;
-        int one = 1;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        struct timeval tv{};
-        tv.tv_sec = static_cast<long>(timeout_ms / 1000);
-        tv.tv_usec = static_cast<int>((timeout_ms % 1000) * 1000);
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        if (::connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
-        ::close(fd);
-        fd = -1;
-    }
-    ::freeaddrinfo(res);
-    if (fd < 0) {
-        return Status::Unavailable("failed to connect to kvcache-master: " + ep.host_header);
-    }
-
-    std::ostringstream req;
-    req << "POST " << uri << " HTTP/1.1\r\n"
-        << "Host: " << ep.host_header << "\r\n"
-        << "Content-Type: text/plain\r\n"
-        << "Content-Length: " << body.size() << "\r\n"
-        << "Connection: close\r\n\r\n"
-        << body;
-    const std::string wire = req.str();
-    if (!SendAll(fd, wire.data(), wire.size())) {
-        ::close(fd);
-        return Status::IoError("failed sending request to kvcache-master");
-    }
-
-    std::string raw;
-    char buf[4096];
-    while (true) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n < 0) {
-            ::close(fd);
-            return Status::IoError("failed receiving reply from kvcache-master");
-        }
-        if (n == 0) break;
-        raw.append(buf, static_cast<std::size_t>(n));
-    }
-    ::close(fd);
-
-    const std::size_t hdr_end = raw.find("\r\n\r\n");
-    if (hdr_end == std::string::npos) {
-        return Status::IoError("malformed HTTP response from kvcache-master");
-    }
-    const std::size_t sp1 = raw.find(' ');
-    if (sp1 == std::string::npos || sp1 + 4 > hdr_end) {
-        return Status::IoError("malformed HTTP status line from kvcache-master");
-    }
-
-    HttpReply reply;
-    reply.status_code = std::stoi(raw.substr(sp1 + 1, 3));
-    reply.body = raw.substr(hdr_end + 4);
-    return reply;
-}
 
 std::vector<RemoteBlockLocation> ParseLocationLine(const std::string& line) {
     std::vector<RemoteBlockLocation> locs;
@@ -154,10 +99,19 @@ std::vector<RemoteBlockLocation> ParseLocationLine(const std::string& line) {
     return locs;
 }
 
+// Persistent Keep-Alive + Multi-Master HA Failover HTTP Directory Client.
 class HttpClusterDirectory final : public IClusterDirectory {
 public:
-    HttpClusterDirectory(ParsedMaster ep, std::uint32_t timeout_ms)
-        : ep_(std::move(ep)), timeout_ms_(timeout_ms) {}
+    HttpClusterDirectory(std::vector<ParsedMaster> masters, std::uint32_t timeout_ms)
+        : masters_(std::move(masters)), timeout_ms_(timeout_ms) {}
+
+    ~HttpClusterDirectory() override {
+        std::lock_guard<std::mutex> lk(pool_mu_);
+        for (auto& [k, vec] : conn_pool_) {
+            for (int fd : vec) ::close(fd);
+        }
+        conn_pool_.clear();
+    }
 
     Status RegisterBlock(const BlockKey& key,
                          const RemoteBlockLocation& loc,
@@ -171,21 +125,14 @@ public:
              << "rkey=" << loc.rkey << "\n"
              << "byte_length=" << loc.byte_length << "\n"
              << "ttl_ms=" << lease_ttl_ms << "\n";
-        auto r = HttpPost(ep_, "/v1/block/register", body.str(), timeout_ms_);
-        if (!r.ok()) return r.status();
-        return r.value().status_code == 200
-            ? Status::Ok()
-            : Status::IoError("kvcache-master register returned HTTP " +
-                              std::to_string(r.value().status_code));
+        return BroadcastMutation("/v1/block/register", body.str());
     }
 
     Status UnregisterBlock(const BlockKey& key, const std::string& node_id) override {
         std::ostringstream body;
         body << "key=" << key.ToHex() << "\n"
              << "node_id=" << node_id << "\n";
-        auto r = HttpPost(ep_, "/v1/block/unregister", body.str(), timeout_ms_);
-        if (!r.ok()) return r.status();
-        return r.value().status_code == 200 ? Status::Ok() : Status::IoError("unregister failed");
+        return BroadcastMutation("/v1/block/unregister", body.str());
     }
 
     StatusOr<std::vector<RemoteBlockLocation>> Lookup(const BlockKey& key) override {
@@ -198,10 +145,9 @@ public:
     StatusOr<std::vector<std::vector<RemoteBlockLocation>>> BatchLookup(
         std::span<const BlockKey> keys) override {
         std::ostringstream body;
-        for (const auto& k : keys) {
-            body << k.ToHex() << "\n";
-        }
-        auto r = HttpPost(ep_, "/v1/block/lookup", body.str(), timeout_ms_);
+        for (const auto& k : keys) body << k.ToHex() << "\n";
+
+        auto r = PostWithFailover("/v1/block/lookup", body.str());
         if (!r.ok()) return r.status();
         if (r.value().status_code != 200) {
             return Status::IoError("kvcache-master lookup returned HTTP " +
@@ -216,9 +162,7 @@ public:
             if (!line.empty() && line.back() == '\r') line.pop_back();
             out.push_back(ParseLocationLine(line));
         }
-        while (out.size() < keys.size()) {
-            out.emplace_back();
-        }
+        while (out.size() < keys.size()) out.emplace_back();
         return out;
     }
 
@@ -229,23 +173,18 @@ public:
              << "endpoint=" << profile.endpoint << "\n"
              << "load=" << profile.load_factor << "\n"
              << "ttl_ms=" << lease_ttl_ms << "\n";
-        auto r = HttpPost(ep_, "/v1/node/heartbeat", body.str(), timeout_ms_);
-        if (!r.ok()) return r.status();
-        return r.value().status_code == 200 ? Status::Ok() : Status::IoError("heartbeat failed");
+        return BroadcastMutation("/v1/node/heartbeat", body.str());
     }
 
     Status NodeLeave(const std::string& node_id) override {
-        auto r = HttpPost(ep_, "/v1/node/leave", "node_id=" + node_id + "\n", timeout_ms_);
-        if (!r.ok()) return r.status();
-        return r.value().status_code == 200 ? Status::Ok() : Status::IoError("node leave failed");
+        return BroadcastMutation("/v1/node/leave", "node_id=" + node_id + "\n");
     }
 
     StatusOr<RoutingDecision> RoutePrefix(std::span<const BlockKey> prefix_keys) override {
         std::ostringstream body;
-        for (const auto& k : prefix_keys) {
-            body << k.ToHex() << "\n";
-        }
-        auto r = HttpPost(ep_, "/v1/route", body.str(), timeout_ms_);
+        for (const auto& k : prefix_keys) body << k.ToHex() << "\n";
+
+        auto r = PostWithFailover("/v1/route", body.str());
         if (!r.ok()) return r.status();
         if (r.value().status_code == 503) {
             return Status::Unavailable("no live inference nodes in kvcache-master");
@@ -272,20 +211,177 @@ public:
     }
 
 private:
-    ParsedMaster ep_;
+    int AcquireConn(const ParsedMaster& ep, bool* reused) {
+        {
+            std::lock_guard<std::mutex> lk(pool_mu_);
+            auto it = conn_pool_.find(ep.host_header);
+            if (it != conn_pool_.end() && !it->second.empty()) {
+                int fd = it->second.back();
+                it->second.pop_back();
+                *reused = true;
+                return fd;
+            }
+        }
+        *reused = false;
+
+        struct addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        struct addrinfo* res = nullptr;
+        const std::string port_str = std::to_string(ep.port);
+        if (::getaddrinfo(ep.host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
+            return -1;
+        }
+        int fd = -1;
+        for (auto* p = res; p != nullptr; p = p->ai_next) {
+            fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+            if (fd < 0) continue;
+            int one = 1;
+            ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+            ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+            struct timeval tv{};
+            tv.tv_sec = static_cast<long>(timeout_ms_ / 1000);
+            tv.tv_usec = static_cast<int>((timeout_ms_ % 1000) * 1000);
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            if (::connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
+            ::close(fd);
+            fd = -1;
+        }
+        ::freeaddrinfo(res);
+        return fd;
+    }
+
+    void ReleaseConn(const ParsedMaster& ep, int fd) {
+        if (fd < 0) return;
+        std::lock_guard<std::mutex> lk(pool_mu_);
+        auto& vec = conn_pool_[ep.host_header];
+        if (vec.size() < 4) {
+            vec.push_back(fd);
+            return;
+        }
+        ::close(fd);
+    }
+
+    StatusOr<HttpReply> PostSingle(const ParsedMaster& ep,
+                                   const std::string& uri,
+                                   const std::string& body) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            bool reused = false;
+            int fd = AcquireConn(ep, &reused);
+            if (fd < 0) {
+                return Status::Unavailable("failed to connect to kvcache-master: " + ep.host_header);
+            }
+
+            std::ostringstream req;
+            req << "POST " << uri << " HTTP/1.1\r\n"
+                << "Host: " << ep.host_header << "\r\n"
+                << "Content-Type: text/plain\r\n"
+                << "Content-Length: " << body.size() << "\r\n"
+                << "Connection: keep-alive\r\n\r\n"
+                << body;
+            const std::string wire = req.str();
+            if (!SendAll(fd, wire.data(), wire.size())) {
+                ::close(fd);
+                if (reused && attempt == 0) continue;
+                return Status::IoError("failed sending request to kvcache-master");
+            }
+
+            std::string raw;
+            char buf[4096];
+            std::size_t hdr_end = std::string::npos;
+            std::size_t content_len = 0;
+            bool recv_err = false;
+
+            while (hdr_end == std::string::npos || raw.size() < hdr_end + 4 + content_len) {
+                const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) {
+                    recv_err = true;
+                    break;
+                }
+                raw.append(buf, static_cast<std::size_t>(n));
+                if (hdr_end == std::string::npos) {
+                    hdr_end = raw.find("\r\n\r\n");
+                    if (hdr_end != std::string::npos) {
+                        const std::string hdrs = raw.substr(0, hdr_end);
+                        auto pos = hdrs.find("Content-Length:");
+                        if (pos == std::string::npos) pos = hdrs.find("content-length:");
+                        if (pos != std::string::npos) content_len = std::stoull(hdrs.substr(pos + 15));
+                    }
+                }
+            }
+
+            if (recv_err || hdr_end == std::string::npos) {
+                ::close(fd);
+                if (reused && attempt == 0) continue;
+                return Status::IoError("failed receiving reply from kvcache-master");
+            }
+
+            ReleaseConn(ep, fd);
+            const std::size_t sp1 = raw.find(' ');
+            if (sp1 == std::string::npos || sp1 + 4 > hdr_end) {
+                return Status::IoError("malformed HTTP status line from kvcache-master");
+            }
+            HttpReply reply;
+            reply.status_code = std::stoi(raw.substr(sp1 + 1, 3));
+            reply.body = raw.substr(hdr_end + 4, content_len);
+            return reply;
+        }
+        return Status::Unavailable("kvcache-master request failed");
+    }
+
+    // Replicates state mutations across all configured HA masters; succeeds if >= 1 master acks!
+    Status BroadcastMutation(const std::string& uri, const std::string& body) {
+        bool any_ok = false;
+        Status last_err = Status::Unavailable("no masters configured");
+        for (std::size_t i = 0; i < masters_.size(); ++i) {
+            auto r = PostSingle(masters_[i], uri, body);
+            if (r.ok() && r.value().status_code == 200) {
+                any_ok = true;
+            } else if (!r.ok()) {
+                last_err = r.status();
+            } else {
+                last_err = Status::IoError("HTTP " + std::to_string(r.value().status_code));
+            }
+        }
+        return any_ok ? Status::Ok() : last_err;
+    }
+
+    // Queries active primary master; automatically fails over to standby masters on failure!
+    StatusOr<HttpReply> PostWithFailover(const std::string& uri, const std::string& body) {
+        const std::size_t start = active_idx_.load(std::memory_order_relaxed);
+        Status last_err = Status::Unavailable("all kvcache-masters unreachable");
+        for (std::size_t off = 0; off < masters_.size(); ++off) {
+            const std::size_t idx = (start + off) % masters_.size();
+            auto r = PostSingle(masters_[idx], uri, body);
+            if (r.ok()) {
+                if (off > 0) active_idx_.store(idx, std::memory_order_relaxed);
+                return r;
+            }
+            last_err = r.status();
+        }
+        return last_err;
+    }
+
+    std::vector<ParsedMaster> masters_;
     std::uint32_t timeout_ms_;
+    std::atomic<std::size_t> active_idx_{0};
+    std::mutex pool_mu_;
+    std::unordered_map<std::string, std::vector<int>> conn_pool_;
 };
 
 }  // namespace
 
 StatusOr<std::shared_ptr<IClusterDirectory>> CreateHttpClusterDirectory(
     const std::string& master_endpoint, std::uint32_t timeout_ms) {
-    ParsedMaster ep;
-    if (!ParseEndpoint(master_endpoint, &ep)) {
+    auto list = ParseEndpointList(master_endpoint);
+    if (list.empty()) {
         return Status::InvalidArgument("invalid master_endpoint: " + master_endpoint);
     }
     return std::shared_ptr<IClusterDirectory>(
-        std::make_shared<HttpClusterDirectory>(std::move(ep), timeout_ms));
+        std::make_shared<HttpClusterDirectory>(std::move(list), timeout_ms));
 }
 
 }  // namespace kvcache

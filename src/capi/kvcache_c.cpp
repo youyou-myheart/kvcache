@@ -1,4 +1,5 @@
 #include "kvcache/kvcache_c.h"
+#include "kvcache/client.hpp"
 #include "kvcache/kvcache.hpp"
 
 #include <algorithm>
@@ -8,6 +9,11 @@
 
 struct kvcache_engine_t {
     std::unique_ptr<kvcache::KVCacheEngine> engine;
+    std::unique_ptr<kvcache::Client> client_owner;
+
+    kvcache::KVCacheEngine* RawEngine() {
+        return client_owner ? &client_owner->Engine() : engine.get();
+    }
 };
 
 struct kvcache_buffer_t {
@@ -125,8 +131,44 @@ int kvcache_c_create(const kvcache_c_config_t* cfg, kvcache_engine_t** out_engin
     return 0;
 }
 
+int kvcache_c_open(const char* dsl_or_null_for_env, kvcache_engine_t** out_engine) {
+    if (!out_engine) return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    kvcache::StatusOr<std::unique_ptr<kvcache::Client>> c_or =
+        (!dsl_or_null_for_env || dsl_or_null_for_env[0] == '\0')
+            ? kvcache::Client::OpenFromEnv()
+            : kvcache::Client::Open(std::string_view(dsl_or_null_for_env));
+    if (!c_or.ok()) {
+        return static_cast<int>(c_or.status().code());
+    }
+    auto* handle = new kvcache_engine_t();
+    handle->client_owner = std::move(c_or).value();
+    *out_engine = handle;
+    return 0;
+}
+
 void kvcache_c_destroy(kvcache_engine_t* engine) {
     delete engine;
+}
+
+int kvcache_c_put_str(
+    kvcache_engine_t* engine,
+    const char* key_str,
+    const void* data,
+    size_t len) {
+    if (!engine || !key_str) return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    const auto k = kvcache::HashStringToBlockKey(key_str);
+    return kvcache_c_put(engine, k.bytes.data(), data, len);
+}
+
+int kvcache_c_get_str(
+    kvcache_engine_t* engine,
+    const char* key_str,
+    void* dst_buf,
+    size_t* in_out_len,
+    int* out_tier) {
+    if (!engine || !key_str) return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    const auto k = kvcache::HashStringToBlockKey(key_str);
+    return kvcache_c_get(engine, k.bytes.data(), dst_buf, in_out_len, out_tier);
 }
 
 void kvcache_c_compute_prefix_key(
@@ -157,11 +199,12 @@ int kvcache_c_put(
     if (!engine || !key_32 || !data || len == 0) {
         return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
     }
-    auto buf_or = engine->engine->AllocateBuffer(len);
+    auto* raw = engine->RawEngine();
+    auto buf_or = raw->AllocateBuffer(len);
     if (!buf_or.ok()) return static_cast<int>(buf_or.status().code());
     auto buf = std::move(buf_or).value();
     std::memcpy(buf.data(), data, len);
-    const auto s = engine->engine->Put(KeyFromRaw(key_32), std::move(buf));
+    const auto s = raw->Put(KeyFromRaw(key_32), std::move(buf));
     return static_cast<int>(s.code());
 }
 
@@ -174,7 +217,7 @@ int kvcache_c_get(
     if (!engine || !key_32 || !dst_buf || !in_out_len) {
         return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
     }
-    auto res = engine->engine->Get(KeyFromRaw(key_32));
+    auto res = engine->RawEngine()->Get(KeyFromRaw(key_32));
     if (!res.status.ok()) {
         if (out_tier) *out_tier = 0;
         return static_cast<int>(res.status.code());
@@ -202,7 +245,7 @@ int kvcache_c_match_prefix(
     for (size_t i = 0; i < num_keys; ++i) {
         keys.push_back(KeyFromRaw(keys_32 + i * 32));
     }
-    auto r = engine->engine->MatchPrefix(keys);
+    auto r = engine->RawEngine()->MatchPrefix(keys);
     if (!r.ok()) return static_cast<int>(r.status().code());
     *out_matched_blocks = r.value().matched_blocks;
     return 0;
@@ -212,7 +255,7 @@ int kvcache_c_alloc_buffer(kvcache_engine_t* engine, size_t bytes, kvcache_buffe
     if (!engine || !out_buf || bytes == 0) {
         return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
     }
-    auto b = engine->engine->AllocateBuffer(bytes);
+    auto b = engine->RawEngine()->AllocateBuffer(bytes);
     if (!b.ok()) return static_cast<int>(b.status().code());
     auto* wrap = new kvcache_buffer_t();
     wrap->handle = std::move(b).value();
@@ -239,7 +282,7 @@ int kvcache_c_put_buffer(
     if (!engine || !key_32 || !buf) {
         return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
     }
-    return static_cast<int>(engine->engine->Put(KeyFromRaw(key_32), buf->handle).code());
+    return static_cast<int>(engine->RawEngine()->Put(KeyFromRaw(key_32), buf->handle).code());
 }
 
 int kvcache_c_get_buffer(
@@ -250,7 +293,7 @@ int kvcache_c_get_buffer(
     if (!engine || !key_32 || !out_buf) {
         return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
     }
-    auto res = engine->engine->Get(KeyFromRaw(key_32));
+    auto res = engine->RawEngine()->Get(KeyFromRaw(key_32));
     if (!res.status.ok()) {
         if (out_tier) *out_tier = 0;
         *out_buf = nullptr;
@@ -265,7 +308,7 @@ int kvcache_c_get_buffer(
 
 size_t kvcache_c_export_prometheus(kvcache_engine_t* engine, char* dst_buf, size_t dst_cap) {
     if (!engine || !dst_buf || dst_cap == 0) return 0;
-    const std::string text = engine->engine->ExportPrometheus();
+    const std::string text = engine->RawEngine()->ExportPrometheus();
     const std::size_t n = std::min(text.size(), dst_cap - 1);
     std::memcpy(dst_buf, text.data(), n);
     dst_buf[n] = '\0';
@@ -274,12 +317,12 @@ size_t kvcache_c_export_prometheus(kvcache_engine_t* engine, char* dst_buf, size
 
 int kvcache_c_flush(kvcache_engine_t* engine, uint32_t timeout_ms) {
     if (!engine) return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
-    return static_cast<int>(engine->engine->Flush(timeout_ms).code());
+    return static_cast<int>(engine->RawEngine()->Flush(timeout_ms).code());
 }
 
 void kvcache_c_get_stats(kvcache_engine_t* engine, kvcache_c_stats_t* out_stats) {
     if (!engine || !out_stats) return;
-    const auto s = engine->engine->Stats();
+    const auto s = engine->RawEngine()->Stats();
     out_stats->l1_hits = s.l1_hits;
     out_stats->shm_hits = s.shm_hits;
     out_stats->peer_p2p_hits = s.peer_p2p_hits;

@@ -67,4 +67,32 @@ public:
         std::uint32_t dst_tp_rank);
 };
 
+// DeepSeek V2/V3 Multi-head Latent Attention (MLA) asymmetric KV layout:
+// Each token stores a TP-invariant shared latent vector (kv_lora_rank + qk_rope_head_dim)
+// plus optional TP-sharded auxiliary heads, eliminating 8x TP storage duplication.
+struct MlaTensorLayout {
+    std::uint32_t num_tokens = 0;
+    std::uint32_t latent_dim = 576;       // e.g. 512 (kv_lora_rank) + 64 (qk_rope_head_dim)
+    std::uint32_t aux_total_heads = 0;    // Optional head-sharded auxiliary component (0 = pure MLA)
+    std::uint32_t aux_head_dim = 0;
+    std::uint32_t elem_bytes = 2;         // 2 = BF16/FP16, 1 = FP8
+};
+
+class MlaLayoutConverter {
+public:
+    // Deduplicates shared latent KV from rank-0 and merges optional auxiliary TP shards
+    // into a single canonical TP-agnostic MLA block.
+    static StatusOr<std::vector<std::byte>> PackCanonical(
+        std::span<const std::byte> shared_latent,
+        const std::vector<std::span<const std::byte>>& aux_tp_shards,
+        const MlaTensorLayout& layout);
+
+    // Extracts (shared_latent, target_rank_aux_slice) for any target Decode TP degree & rank.
+    static StatusOr<std::pair<std::vector<std::byte>, std::vector<std::byte>>> UnpackForTpRank(
+        std::span<const std::byte> canonical_block,
+        const MlaTensorLayout& layout,
+        std::uint32_t dst_tp_size,
+        std::uint32_t dst_tp_rank);
+};
+
 }  // namespace kvcache

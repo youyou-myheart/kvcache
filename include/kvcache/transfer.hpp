@@ -4,6 +4,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <future>
 #include <span>
 #include <vector>
 
@@ -35,6 +37,15 @@ public:
 
     // Scatters a contiguous cached BufferHandle back into PagedAttention KV page slots.
     Status ScatterFromBuffer(const BufferHandle& src, std::span<const PageSlice> dst_pages);
+
+    // Non-blocking async Gather/Scatter with completion callback (CUDA Event / worker thread).
+    std::future<Status> GatherAsync(std::vector<PageSlice> src_pages,
+                                    BufferHandle dst,
+                                    std::function<void(Status)> on_complete = nullptr);
+
+    std::future<Status> ScatterAsync(BufferHandle src,
+                                     std::vector<PageSlice> dst_pages,
+                                     std::function<void(Status)> on_complete = nullptr);
 
     // Synchronizes any pending async CUDA stream operations.
     Status Synchronize();

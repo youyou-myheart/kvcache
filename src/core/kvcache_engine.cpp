@@ -339,6 +339,18 @@ struct KVCacheEngine::Impl {
         return out;
     }
 
+    void RegisterLocalReplica(const BlockKey& key, const BufferHandle& buffer) {
+        if (!cluster_dir || !p2p || buffer.empty()) return;
+        RemoteBlockLocation loc;
+        loc.node_id = config.node_id;
+        loc.endpoint = p2p->ListenEndpoint();
+        loc.tier = Tier::kL1Memory;
+        loc.remote_addr = reinterpret_cast<std::uint64_t>(buffer.data());
+        loc.rkey = buffer.backing() ? buffer.backing()->rdma_rkey : 0;
+        loc.byte_length = buffer.size();
+        (void)cluster_dir->RegisterBlock(key, loc, config.cluster_lease_ttl_ms);
+    }
+
     void WriteL2(const BlockKey& key, const BufferHandle& buf) {
         if (!l2 || buf.empty()) return;
         BufferHandle to_store = MaybeCompress(buf);
@@ -391,6 +403,9 @@ struct KVCacheEngine::Impl {
                         BufferHandle exact = buf.Slice(0, actual_len);
                         if (config.pipeline.promote_on_peer_hit_to_l1) {
                             l1->Put(key, exact, opts.priority);
+                            // Hotspot multi-replica diffusion: register our promoted L1 copy
+                            // so subsequent Decode peers load-balance across us too!
+                            RegisterLocalReplica(key, exact);
                         }
                         peer_p2p_hits.fetch_add(1, std::memory_order_relaxed);
                         return {Status::Ok(), Tier::kPeerL1, std::move(exact)};
@@ -470,6 +485,7 @@ struct KVCacheEngine::Impl {
                 BufferHandle exact = std::move(dec_or).value();
                 if (config.pipeline.promote_on_l3_hit_to_l1) {
                     l1->Put(key, exact, opts.priority);
+                    RegisterLocalReplica(key, exact);
                 }
                 if (config.pipeline.promote_on_l3_hit_to_l2 && l2_pool) {
                     l2_pool->Enqueue(PendingTask{key, exact, {}});
@@ -685,16 +701,7 @@ Status KVCacheEngine::Put(const BlockKey& key, BufferHandle buffer, const PutOpt
     }
 
     // Publish L1 presence to cluster directory for peer P2P / RDMA direct reads.
-    if (impl_->cluster_dir && impl_->p2p) {
-        RemoteBlockLocation loc;
-        loc.node_id = impl_->config.node_id;
-        loc.endpoint = impl_->p2p->ListenEndpoint();
-        loc.tier = Tier::kL1Memory;
-        loc.remote_addr = reinterpret_cast<std::uint64_t>(buffer.data());
-        loc.rkey = buffer.backing() ? buffer.backing()->rdma_rkey : 0;
-        loc.byte_length = buffer.size();
-        (void)impl_->cluster_dir->RegisterBlock(key, loc, impl_->config.cluster_lease_ttl_ms);
-    }
+    impl_->RegisterLocalReplica(key, buffer);
 
     if (impl_->config.write_policy == WritePolicy::kAsyncWriteBehind) {
         if (impl_->l2_pool) impl_->l2_pool->Enqueue(PendingTask{key, buffer, opts});

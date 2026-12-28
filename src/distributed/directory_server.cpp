@@ -5,6 +5,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <mutex>
 #include <netinet/in.h>
@@ -16,7 +18,6 @@
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace kvcache {
@@ -32,8 +33,12 @@ std::uint64_t NowMs() {
 bool SendAll(int fd, const void* buf, std::size_t len) {
     const auto* p = static_cast<const std::uint8_t*>(buf);
     std::size_t done = 0;
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
     while (done < len) {
-        const ssize_t n = ::send(fd, p + done, len - done, 0);
+        const ssize_t n = ::send(fd, p + done, len - done, flags);
         if (n <= 0) return false;
         done += static_cast<std::size_t>(n);
     }
@@ -82,18 +87,81 @@ struct ClusterDirectoryServer::Impl {
     mutable std::mutex mu;
     std::unordered_map<std::string, NodeEntry> nodes;
     std::unordered_map<BlockKey, std::vector<RemoteBlockLocation>, BlockKeyHash> block_index;
+    std::unordered_map<BlockKey, std::uint64_t, BlockKeyHash> block_heat;
 
     std::atomic<std::uint64_t> registrations_total{0};
     std::atomic<std::uint64_t> lookups_total{0};
     std::atomic<std::uint64_t> routes_total{0};
     std::atomic<std::uint64_t> reaped_nodes_total{0};
+    std::atomic<std::uint64_t> rr_counter{0};
+
+    void SaveStateSnapshotLocked() {
+        if (cfg.state_file.empty()) return;
+        const std::string tmp = cfg.state_file + ".tmp";
+        std::ofstream ofs(tmp, std::ios::trunc);
+        if (!ofs.is_open()) return;
+
+        for (const auto& [nid, nentry] : nodes) {
+            ofs << "N\t" << nid << "\t" << nentry.profile.endpoint << "\t"
+                << nentry.profile.load_factor << "\n";
+        }
+        for (const auto& [key, vec] : block_index) {
+            const std::string hex = key.ToHex();
+            for (const auto& loc : vec) {
+                ofs << "B\t" << hex << "\t" << loc.node_id << "\t" << loc.endpoint << "\t"
+                    << static_cast<int>(loc.tier) << "\t" << loc.remote_addr << "\t"
+                    << loc.rkey << "\t" << loc.byte_length << "\n";
+            }
+        }
+        ofs.close();
+        std::error_code ec;
+        std::filesystem::rename(tmp, cfg.state_file, ec);
+    }
+
+    void LoadStateSnapshotLocked() {
+        if (cfg.state_file.empty() || !std::filesystem::exists(cfg.state_file)) return;
+        std::ifstream ifs(cfg.state_file);
+        if (!ifs.is_open()) return;
+
+        const std::uint64_t now = NowMs();
+        const std::uint64_t exp = now + cfg.default_lease_ttl_ms;
+        std::string line;
+        while (std::getline(ifs, line)) {
+            std::vector<std::string> cols;
+            std::istringstream ss(line);
+            std::string c;
+            while (std::getline(ss, c, '\t')) cols.push_back(c);
+            if (cols.empty()) continue;
+            if (cols[0] == "N" && cols.size() >= 4) {
+                auto& ne = nodes[cols[1]];
+                ne.profile.node_id = cols[1];
+                ne.profile.endpoint = cols[2];
+                ne.profile.load_factor = std::stod(cols[3]);
+                ne.expire_ms = exp;
+            } else if (cols[0] == "B" && cols.size() >= 8) {
+                auto k = BlockKey::FromHex(cols[1]);
+                if (!k.has_value()) continue;
+                RemoteBlockLocation loc;
+                loc.node_id = cols[2];
+                loc.endpoint = cols[3];
+                loc.tier = static_cast<Tier>(std::stoi(cols[4]));
+                loc.remote_addr = std::stoull(cols[5]);
+                loc.rkey = static_cast<std::uint32_t>(std::stoul(cols[6]));
+                loc.byte_length = std::stoull(cols[7]);
+                loc.expire_ms = exp;
+                nodes[loc.node_id].profile.node_id = loc.node_id;
+                if (!loc.endpoint.empty()) nodes[loc.node_id].profile.endpoint = loc.endpoint;
+                nodes[loc.node_id].expire_ms = exp;
+                nodes[loc.node_id].blocks[*k] = loc.tier;
+                block_index[*k].push_back(std::move(loc));
+            }
+        }
+    }
 
     void PruneExpiredLocked(std::uint64_t now) {
         std::vector<std::string> dead_nodes;
         for (const auto& [nid, entry] : nodes) {
-            if (entry.expire_ms <= now) {
-                dead_nodes.push_back(nid);
-            }
+            if (entry.expire_ms <= now) dead_nodes.push_back(nid);
         }
         for (const auto& nid : dead_nodes) {
             RemoveNodeLocked(nid);
@@ -112,28 +180,32 @@ struct ClusterDirectoryServer::Impl {
                           return loc.node_id == node_id;
                       }),
                       vec.end());
-            if (vec.empty()) block_index.erase(bit);
+            if (vec.empty()) {
+                block_index.erase(bit);
+                block_heat.erase(k);
+            }
         }
         nodes.erase(nit);
     }
 
     std::string BuildHttpResponse(int status_code, const std::string& reason,
                                   const std::string& body,
-                                  const std::string& content_type = "text/plain; charset=utf-8") {
+                                  bool keep_alive = false) {
         std::ostringstream oss;
         oss << "HTTP/1.1 " << status_code << " " << reason << "\r\n"
-            << "Content-Type: " << content_type << "\r\n"
+            << "Content-Type: text/plain; charset=utf-8\r\n"
             << "Content-Length: " << body.size() << "\r\n"
-            << "Connection: close\r\n\r\n"
+            << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n\r\n"
             << body;
         return oss.str();
     }
 
     std::string HandleRequest(const std::string& method,
                               const std::string& uri,
-                              const std::string& body) {
+                              const std::string& body,
+                              bool keep_alive) {
         if (method == "GET" && uri == "/healthz") {
-            return BuildHttpResponse(200, "OK", "ok\n");
+            return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
 
         if (method == "GET" && uri == "/metrics") {
@@ -164,7 +236,7 @@ struct ClusterDirectoryServer::Impl {
               << "# HELP kvcache_master_reaped_nodes_total Expired/dead nodes reaped.\n"
               << "# TYPE kvcache_master_reaped_nodes_total counter\n"
               << "kvcache_master_reaped_nodes_total " << reaped_nodes_total.load() << "\n";
-            return BuildHttpResponse(200, "OK", m.str());
+            return BuildHttpResponse(200, "OK", m.str(), keep_alive);
         }
 
         if (method == "GET" && uri == "/v1/nodes") {
@@ -177,13 +249,13 @@ struct ClusterDirectoryServer::Impl {
                 out << nid << "\t" << entry.profile.endpoint << "\t"
                     << entry.profile.load_factor << "\t" << rem << "\n";
             }
-            return BuildHttpResponse(200, "OK", out.str());
+            return BuildHttpResponse(200, "OK", out.str(), keep_alive);
         }
 
         if (method == "POST" && uri == "/v1/node/heartbeat") {
             auto kv = ParseKvLines(body);
             const std::string node_id = kv["node_id"];
-            if (node_id.empty()) return BuildHttpResponse(400, "Bad Request", "missing node_id\n");
+            if (node_id.empty()) return BuildHttpResponse(400, "Bad Request", "missing node_id\n", keep_alive);
             const std::uint32_t ttl =
                 kv.count("ttl_ms") ? static_cast<std::uint32_t>(std::stoul(kv["ttl_ms"]))
                                    : cfg.default_lease_ttl_ms;
@@ -197,16 +269,18 @@ struct ClusterDirectoryServer::Impl {
             if (!kv["endpoint"].empty()) entry.profile.endpoint = kv["endpoint"];
             entry.profile.load_factor = load;
             entry.expire_ms = now + (ttl > 0 ? ttl : cfg.default_lease_ttl_ms);
-            return BuildHttpResponse(200, "OK", "ok\n");
+            SaveStateSnapshotLocked();
+            return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
 
         if (method == "POST" && uri == "/v1/node/leave") {
             auto kv = ParseKvLines(body);
             const std::string node_id = kv["node_id"];
-            if (node_id.empty()) return BuildHttpResponse(400, "Bad Request", "missing node_id\n");
+            if (node_id.empty()) return BuildHttpResponse(400, "Bad Request", "missing node_id\n", keep_alive);
             std::lock_guard<std::mutex> lock(mu);
             RemoveNodeLocked(node_id);
-            return BuildHttpResponse(200, "OK", "ok\n");
+            SaveStateSnapshotLocked();
+            return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
 
         if (method == "POST" && uri == "/v1/block/register") {
@@ -214,7 +288,7 @@ struct ClusterDirectoryServer::Impl {
             auto key_opt = BlockKey::FromHex(kv["key"]);
             const std::string node_id = kv["node_id"];
             if (!key_opt.has_value() || node_id.empty()) {
-                return BuildHttpResponse(400, "Bad Request", "missing key or node_id\n");
+                return BuildHttpResponse(400, "Bad Request", "missing key or node_id\n", keep_alive);
             }
             const std::uint32_t ttl =
                 kv.count("ttl_ms") ? static_cast<std::uint32_t>(std::stoul(kv["ttl_ms"]))
@@ -246,7 +320,8 @@ struct ClusterDirectoryServer::Impl {
                       vec.end());
             vec.push_back(std::move(loc));
             registrations_total.fetch_add(1, std::memory_order_relaxed);
-            return BuildHttpResponse(200, "OK", "ok\n");
+            SaveStateSnapshotLocked();
+            return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
 
         if (method == "POST" && uri == "/v1/block/unregister") {
@@ -254,7 +329,7 @@ struct ClusterDirectoryServer::Impl {
             auto key_opt = BlockKey::FromHex(kv["key"]);
             const std::string node_id = kv["node_id"];
             if (!key_opt.has_value() || node_id.empty()) {
-                return BuildHttpResponse(400, "Bad Request", "missing key or node_id\n");
+                return BuildHttpResponse(400, "Bad Request", "missing key or node_id\n", keep_alive);
             }
             std::lock_guard<std::mutex> lock(mu);
             auto nit = nodes.find(node_id);
@@ -266,15 +341,20 @@ struct ClusterDirectoryServer::Impl {
                               return e.node_id == node_id;
                           }),
                           vec.end());
-                if (vec.empty()) block_index.erase(bit);
+                if (vec.empty()) {
+                    block_index.erase(bit);
+                    block_heat.erase(*key_opt);
+                }
             }
-            return BuildHttpResponse(200, "OK", "ok\n");
+            SaveStateSnapshotLocked();
+            return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
 
         if (method == "POST" && uri == "/v1/block/lookup") {
             const auto hex_keys = ParseLines(body);
             const std::uint64_t now = NowMs();
             lookups_total.fetch_add(1, std::memory_order_relaxed);
+            const std::uint64_t rr = rr_counter.fetch_add(1, std::memory_order_relaxed);
 
             std::ostringstream out;
             std::lock_guard<std::mutex> lock(mu);
@@ -295,17 +375,36 @@ struct ClusterDirectoryServer::Impl {
                               return e.expire_ms <= now || nodes.find(e.node_id) == nodes.end();
                           }),
                           vec.end());
+                if (vec.empty()) {
+                    out << "\n";
+                    continue;
+                }
+
+                // Track heat and order peers by lowest load + round-robin offset
+                // so hot System Prompt replicas share NIC bandwidth evenly!
+                ++block_heat[*key_opt];
+                std::vector<const RemoteBlockLocation*> ordered;
+                ordered.reserve(vec.size());
+                for (std::size_t i = 0; i < vec.size(); ++i) {
+                    ordered.push_back(&vec[(i + rr) % vec.size()]);
+                }
+                std::stable_sort(ordered.begin(), ordered.end(),
+                                 [this](const RemoteBlockLocation* a, const RemoteBlockLocation* b) {
+                                     return nodes[a->node_id].profile.load_factor <
+                                            nodes[b->node_id].profile.load_factor;
+                                 });
+
                 bool first = true;
-                for (const auto& loc : vec) {
+                for (const auto* loc : ordered) {
                     if (!first) out << ";";
                     first = false;
-                    out << loc.node_id << "|" << loc.endpoint << "|"
-                        << static_cast<int>(loc.tier) << "|" << loc.remote_addr << "|"
-                        << loc.rkey << "|" << loc.byte_length;
+                    out << loc->node_id << "|" << loc->endpoint << "|"
+                        << static_cast<int>(loc->tier) << "|" << loc->remote_addr << "|"
+                        << loc->rkey << "|" << loc->byte_length;
                 }
                 out << "\n";
             }
-            return BuildHttpResponse(200, "OK", out.str());
+            return BuildHttpResponse(200, "OK", out.str(), keep_alive);
         }
 
         if (method == "POST" && uri == "/v1/route") {
@@ -322,7 +421,7 @@ struct ClusterDirectoryServer::Impl {
             std::lock_guard<std::mutex> lock(mu);
             PruneExpiredLocked(now);
             if (nodes.empty()) {
-                return BuildHttpResponse(503, "Service Unavailable", "no live nodes\n");
+                return BuildHttpResponse(503, "Service Unavailable", "no live nodes\n", keep_alive);
             }
 
             bool has_best = false;
@@ -355,54 +454,78 @@ struct ClusterDirectoryServer::Impl {
                 << "endpoint=" << best.endpoint << "\n"
                 << "hits=" << best.estimated_prefix_hits << "\n"
                 << "score=" << best.score << "\n";
-            return BuildHttpResponse(200, "OK", out.str());
+            return BuildHttpResponse(200, "OK", out.str(), keep_alive);
         }
 
-        return BuildHttpResponse(404, "Not Found", "unknown endpoint\n");
+        return BuildHttpResponse(404, "Not Found", "unknown endpoint\n", keep_alive);
     }
 
+    // Supports persistent HTTP/1.1 Keep-Alive requests on a single socket!
     void HandleClient(int client_fd) {
         int one = 1;
         ::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        struct timeval tv{};
-        tv.tv_sec = 5;
-        ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+        ::setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+        std::string buffer;
+        char chunk[4096];
 
-        std::string req;
-        char buf[4096];
-        std::size_t hdr_end = std::string::npos;
-        std::size_t content_len = 0;
-        while (true) {
-            const ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
-            if (n <= 0) break;
-            req.append(buf, static_cast<std::size_t>(n));
-            if (hdr_end == std::string::npos) {
-                hdr_end = req.find("\r\n\r\n");
-                if (hdr_end != std::string::npos) {
-                    const std::string hdrs = req.substr(0, hdr_end);
-                    auto pos = hdrs.find("Content-Length:");
-                    if (pos == std::string::npos) pos = hdrs.find("content-length:");
-                    if (pos != std::string::npos) {
-                        content_len = std::stoull(hdrs.substr(pos + 15));
+        while (running.load(std::memory_order_acquire)) {
+            std::size_t hdr_end = buffer.find("\r\n\r\n");
+            std::size_t content_len = 0;
+            if (hdr_end != std::string::npos) {
+                const std::string hdrs = buffer.substr(0, hdr_end);
+                auto pos = hdrs.find("Content-Length:");
+                if (pos == std::string::npos) pos = hdrs.find("content-length:");
+                if (pos != std::string::npos) content_len = std::stoull(hdrs.substr(pos + 15));
+            }
+
+            while (hdr_end == std::string::npos || buffer.size() < hdr_end + 4 + content_len) {
+                struct pollfd pfd{};
+                pfd.fd = client_fd;
+                pfd.events = POLLIN;
+                const int pr = ::poll(&pfd, 1, 50);
+                if (pr == 0) {
+                    if (!running.load(std::memory_order_acquire)) return;
+                    continue;
+                }
+                if (pr < 0) return;
+                const ssize_t n = ::recv(client_fd, chunk, sizeof(chunk), 0);
+                if (n <= 0) return;
+                buffer.append(chunk, static_cast<std::size_t>(n));
+                if (hdr_end == std::string::npos) {
+                    hdr_end = buffer.find("\r\n\r\n");
+                    if (hdr_end != std::string::npos) {
+                        const std::string hdrs = buffer.substr(0, hdr_end);
+                        auto pos = hdrs.find("Content-Length:");
+                        if (pos == std::string::npos) pos = hdrs.find("content-length:");
+                        if (pos != std::string::npos) content_len = std::stoull(hdrs.substr(pos + 15));
                     }
                 }
             }
-            if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + content_len) {
-                break;
+
+            const std::string hdrs = buffer.substr(0, hdr_end);
+            const std::string body = buffer.substr(hdr_end + 4, content_len);
+            buffer.erase(0, hdr_end + 4 + content_len);
+
+            const bool keep_alive =
+                (hdrs.find("Connection: close") == std::string::npos &&
+                 hdrs.find("connection: close") == std::string::npos);
+
+            std::istringstream line_ss(hdrs);
+            std::string method, uri, ver;
+            line_ss >> method >> uri >> ver;
+
+            const std::string resp = HandleRequest(method, uri, body, keep_alive);
+            if (!SendAll(client_fd, resp.data(), resp.size()) || !keep_alive) {
+                return;
             }
         }
-        if (hdr_end == std::string::npos) return;
-
-        std::istringstream line_ss(req.substr(0, hdr_end));
-        std::string method, uri, ver;
-        line_ss >> method >> uri >> ver;
-        const std::string body =
-            (req.size() >= hdr_end + 4) ? req.substr(hdr_end + 4, content_len) : "";
-
-        const std::string resp = HandleRequest(method, uri, body);
-        (void)SendAll(client_fd, resp.data(), resp.size());
     }
+
+    std::mutex srv_mu;
+    std::vector<int> active_fds;
+    std::vector<std::thread> client_threads;
 
     void AcceptLoop() {
         const int fd = listen_fd.load(std::memory_order_acquire);
@@ -417,8 +540,19 @@ struct ClusterDirectoryServer::Impl {
             socklen_t len = sizeof(peer);
             int client_fd = ::accept(fd, reinterpret_cast<struct sockaddr*>(&peer), &len);
             if (client_fd < 0) continue;
-            HandleClient(client_fd);
-            ::close(client_fd);
+
+            std::lock_guard<std::mutex> lk(srv_mu);
+            active_fds.push_back(client_fd);
+            client_threads.emplace_back([this, client_fd] {
+                HandleClient(client_fd);
+                {
+                    std::lock_guard<std::mutex> lk2(srv_mu);
+                    active_fds.erase(
+                        std::remove(active_fds.begin(), active_fds.end(), client_fd),
+                        active_fds.end());
+                }
+                ::close(client_fd);
+            });
         }
     }
 };
@@ -434,6 +568,10 @@ StatusOr<std::unique_ptr<ClusterDirectoryServer>> ClusterDirectoryServer::Start(
     const DirectoryServerConfig& cfg) {
     auto impl = std::make_unique<Impl>();
     impl->cfg = cfg;
+    {
+        std::lock_guard<std::mutex> lk(impl->mu);
+        impl->LoadStateSnapshotLocked();
+    }
 
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return Status::IoError("failed to create directory server socket");
@@ -481,6 +619,17 @@ void ClusterDirectoryServer::Stop() {
     if (impl_->running.exchange(false, std::memory_order_acq_rel)) {
         if (impl_->accept_thread.joinable()) {
             impl_->accept_thread.join();
+        }
+        std::vector<std::thread> workers;
+        {
+            std::lock_guard<std::mutex> lk(impl_->srv_mu);
+            for (int cfd : impl_->active_fds) {
+                ::shutdown(cfd, SHUT_RDWR);
+            }
+            workers = std::move(impl_->client_threads);
+        }
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
         }
     }
     const int fd = impl_->listen_fd.exchange(-1, std::memory_order_acq_rel);

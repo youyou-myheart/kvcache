@@ -6,7 +6,16 @@ namespace kvcache::internal {
 
 MemoryTier::MemoryTier(const L1Config& cfg, EvictionCallback on_evict)
     : cfg_(cfg), on_evict_(std::move(on_evict)) {
-    const std::size_t num_shards = std::max<std::size_t>(cfg_.num_shards, 1);
+    // Adaptive shard clamping: avoid splitting small L1 budgets across 64 tiny shards
+    // (prevents balls-into-bins premature eviction on <= 128 MiB caches).
+    std::size_t desired_shards = std::max<std::size_t>(cfg_.num_shards, 1);
+    if (desired_shards > 1) {
+        constexpr std::size_t kMinRecommendedBytesPerShard = 8ULL * 1024ULL * 1024ULL;  // 8 MiB
+        const std::size_t max_reasonable_shards =
+            std::max<std::size_t>(cfg_.max_bytes / kMinRecommendedBytesPerShard, 1);
+        desired_shards = std::min(desired_shards, max_reasonable_shards);
+    }
+    const std::size_t num_shards = desired_shards;
     const std::size_t per_shard = std::max<std::size_t>(cfg_.max_bytes / num_shards, 4096);
     const double prob_ratio = std::clamp(cfg_.probation_ratio, 0.05, 0.5);
 
