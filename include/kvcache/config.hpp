@@ -93,6 +93,9 @@ struct AsyncPipelineConfig {
 
 struct EngineConfig {
     std::string node_id = "local-node";
+    std::uint32_t cluster_lease_ttl_ms = 15000;      // Node & block lease TTL in kvcache-master
+    std::uint32_t heartbeat_interval_ms = 3000;      // Background heartbeat interval (0 = disabled)
+    double initial_load_factor = 0.0;                // Reported to PrefixAffinityRouter
     L1Config l1;
     L2Config l2;
     WritePolicy write_policy = WritePolicy::kAsyncWriteBehind;

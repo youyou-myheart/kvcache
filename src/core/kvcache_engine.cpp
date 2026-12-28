@@ -200,6 +200,41 @@ struct KVCacheEngine::Impl {
     std::atomic<std::uint64_t> compressed_bytes_saved{0};
     std::atomic<bool> shutdown_called{false};
 
+    std::mutex hb_mu;
+    std::condition_variable hb_cv;
+    bool hb_stop = false;
+    std::thread hb_thread;
+
+    void StartHeartbeatLoop() {
+        if (!cluster_dir || !p2p) return;
+        NodeRoutingProfile prof{config.node_id, p2p->ListenEndpoint(), config.initial_load_factor};
+        (void)cluster_dir->SendHeartbeat(prof, config.cluster_lease_ttl_ms);
+
+        if (config.heartbeat_interval_ms == 0) return;
+        hb_thread = std::thread([this] {
+            while (true) {
+                std::unique_lock<std::mutex> lk(hb_mu);
+                hb_cv.wait_for(lk, std::chrono::milliseconds(config.heartbeat_interval_ms),
+                               [this] { return hb_stop; });
+                if (hb_stop) return;
+                lk.unlock();
+
+                NodeRoutingProfile p{config.node_id, p2p->ListenEndpoint(),
+                                     config.initial_load_factor};
+                (void)cluster_dir->SendHeartbeat(p, config.cluster_lease_ttl_ms);
+            }
+        });
+    }
+
+    void StopHeartbeatLoop() {
+        {
+            std::lock_guard<std::mutex> lk(hb_mu);
+            hb_stop = true;
+        }
+        hb_cv.notify_all();
+        if (hb_thread.joinable()) hb_thread.join();
+    }
+
     Status Init() {
         slab_pool = std::make_shared<internal::AlignedSlabPool>(
             config.l1.max_bytes, config.l1.slab_alignment, config.l1.use_cuda_pinned);
@@ -262,12 +297,13 @@ struct KVCacheEngine::Impl {
             };
         l1 = std::make_unique<internal::MemoryTier>(config.l1, std::move(evict_cb));
 
-        // Start P2P server if transport is configured.
+        // Start P2P server and background cluster heartbeat if configured.
         if (p2p) {
             Status s = p2p->StartServer([this](const BlockKey& k) -> std::optional<BufferHandle> {
                 return l1->Get(k);
             });
             if (!s.ok()) return s;
+            StartHeartbeatLoop();
         }
         return Status::Ok();
     }
@@ -529,6 +565,7 @@ StatusOr<MatchResult> KVCacheEngine::MatchPrefix(
     MatchResult result;
     result.block_tiers.reserve(prefix_keys.size());
 
+    // Step 1: Local fast check (L1 -> SHM -> L2). Stop at first local miss or check peer L1 in batch.
     std::size_t idx = 0;
     while (idx < prefix_keys.size()) {
         if (impl_->l1->Exists(prefix_keys[idx])) {
@@ -541,29 +578,43 @@ StatusOr<MatchResult> KVCacheEngine::MatchPrefix(
             ++idx;
             continue;
         }
+        break;
+    }
+
+    // Step 2: Single BatchLookup against distributed cluster directory for remaining suffix.
+    if (idx < prefix_keys.size()) {
+        std::vector<bool> peer_hit(prefix_keys.size() - idx, false);
         if (opts.allow_peer_p2p && impl_->cluster_dir && impl_->p2p) {
-            auto locs_or = impl_->cluster_dir->Lookup(prefix_keys[idx]);
-            bool found_peer = false;
-            if (locs_or.ok()) {
-                for (const auto& loc : locs_or.value()) {
-                    if (loc.node_id != impl_->config.node_id) {
-                        found_peer = true;
-                        break;
+            auto batch_or = impl_->cluster_dir->BatchLookup(prefix_keys.subspan(idx));
+            if (batch_or.ok()) {
+                const auto& lists = batch_or.value();
+                for (std::size_t i = 0; i < lists.size() && i < peer_hit.size(); ++i) {
+                    for (const auto& loc : lists[i]) {
+                        if (loc.node_id != impl_->config.node_id) {
+                            peer_hit[i] = true;
+                            break;
+                        }
                     }
                 }
             }
-            if (found_peer) {
+        }
+
+        std::size_t rel = 0;
+        while (idx < prefix_keys.size()) {
+            if (impl_->l1->Exists(prefix_keys[idx])) {
+                result.block_tiers.push_back(Tier::kL1Memory);
+            } else if (impl_->shm_l1 && impl_->shm_l1->Exists(prefix_keys[idx])) {
+                result.block_tiers.push_back(Tier::kShmL1);
+            } else if (peer_hit[rel]) {
                 result.block_tiers.push_back(Tier::kPeerL1);
-                ++idx;
-                continue;
+            } else if (opts.allow_l2 && impl_->l2 && impl_->l2->Exists(prefix_keys[idx])) {
+                result.block_tiers.push_back(Tier::kL2Nvme);
+            } else {
+                break;
             }
-        }
-        if (opts.allow_l2 && impl_->l2 && impl_->l2->Exists(prefix_keys[idx])) {
-            result.block_tiers.push_back(Tier::kL2Nvme);
             ++idx;
-            continue;
+            ++rel;
         }
-        break;
     }
 
     if (idx < prefix_keys.size() && opts.allow_l3 && impl_->l3 &&
@@ -642,7 +693,7 @@ Status KVCacheEngine::Put(const BlockKey& key, BufferHandle buffer, const PutOpt
         loc.remote_addr = reinterpret_cast<std::uint64_t>(buffer.data());
         loc.rkey = buffer.backing() ? buffer.backing()->rdma_rkey : 0;
         loc.byte_length = buffer.size();
-        (void)impl_->cluster_dir->RegisterBlock(key, loc);
+        (void)impl_->cluster_dir->RegisterBlock(key, loc, impl_->config.cluster_lease_ttl_ms);
     }
 
     if (impl_->config.write_policy == WritePolicy::kAsyncWriteBehind) {
@@ -733,6 +784,10 @@ Status KVCacheEngine::Shutdown() {
     bool expected = false;
     if (!impl_->shutdown_called.compare_exchange_strong(expected, true)) {
         return Status::Ok();
+    }
+    impl_->StopHeartbeatLoop();
+    if (impl_->cluster_dir && impl_->p2p) {
+        (void)impl_->cluster_dir->NodeLeave(impl_->config.node_id);
     }
     if (impl_->p2p) impl_->p2p->StopServer();
     if (impl_->l2_pool) impl_->l2_pool->Stop();

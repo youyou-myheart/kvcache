@@ -42,6 +42,8 @@ int kvcache_c_create(const kvcache_c_config_t* cfg, kvcache_engine_t** out_engin
     if (!cfg || !out_engine) return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
 
     kvcache::EngineConfig ec;
+    if (cfg->node_id && cfg->node_id[0] != '\0') ec.node_id = cfg->node_id;
+    if (cfg->cluster_lease_ttl_ms > 0) ec.cluster_lease_ttl_ms = cfg->cluster_lease_ttl_ms;
     if (cfg->l1_max_bytes > 0) ec.l1.max_bytes = cfg->l1_max_bytes;
     if (cfg->l1_num_shards > 0) ec.l1.num_shards = cfg->l1_num_shards;
     if (cfg->l1_shm_name && cfg->l1_shm_name[0] != '\0') {
@@ -97,7 +99,22 @@ int kvcache_c_create(const kvcache_c_config_t* cfg, kvcache_engine_t** out_engin
         l3 = kvcache::CreateCompositeBackend(std::move(l3_tiers));
     }
 
-    auto eng_or = kvcache::KVCacheEngine::Create(ec, std::move(l3));
+    std::shared_ptr<kvcache::IClusterDirectory> cluster_dir = nullptr;
+    std::shared_ptr<kvcache::IP2PTransport> p2p = nullptr;
+    if (cfg->master_endpoint && cfg->master_endpoint[0] != '\0') {
+        auto dir_or = kvcache::CreateHttpClusterDirectory(cfg->master_endpoint);
+        if (!dir_or.ok()) return static_cast<int>(dir_or.status().code());
+        cluster_dir = std::move(dir_or).value();
+
+        const std::string bind_host =
+            (cfg->p2p_bind_host && cfg->p2p_bind_host[0] != '\0') ? cfg->p2p_bind_host : "127.0.0.1";
+        auto p2p_or = kvcache::CreateTcpP2PTransport(bind_host, cfg->p2p_bind_port);
+        if (!p2p_or.ok()) return static_cast<int>(p2p_or.status().code());
+        p2p = std::move(p2p_or).value();
+    }
+
+    auto eng_or = kvcache::KVCacheEngine::Create(
+        ec, std::move(l3), std::move(cluster_dir), std::move(p2p));
     if (!eng_or.ok()) {
         return static_cast<int>(eng_or.status().code());
     }

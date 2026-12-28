@@ -2,9 +2,13 @@
 """End-to-end Python tests for libkvcache_c zero-copy, vLLM Connector, and SGLang HiCache."""
 
 import os
+import socket
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -110,6 +114,61 @@ class TestKVCachePythonE2E(unittest.TestCase):
             self.assertTrue(sglang.exists("h0"))
             self.assertEqual(sglang.batch_exists(["h0", "h1", "h_missing"]), 2)
             self.assertEqual(sglang.batch_get(["h0", "h1"]), [b"aaa" * 64, b"bbb" * 64])
+
+    def test_standalone_kvcache_master_and_python_p2p(self):
+        lib_path = resolve_lib_path()
+        master_bin = (lib_path.parent if lib_path else (ROOT / "build")) / "kvcache_master"
+        self.assertTrue(master_bin.exists(), f"missing {master_bin}")
+
+        # Pick an ephemeral free port for kvcache_master daemon.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        proc = subprocess.Popen(
+            [str(master_bin), f"--listen=127.0.0.1:{port}", "--lease-ttl-ms=10000"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            endpoint = f"http://127.0.0.1:{port}"
+            # Wait for /healthz
+            for _ in range(40):
+                try:
+                    with urllib.request.urlopen(f"{endpoint}/healthz", timeout=1) as resp:
+                        if resp.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.05)
+
+            with KVCacheClient(
+                l1_max_bytes=4 * 1024 * 1024,
+                node_id="py-prefill",
+                master_endpoint=endpoint,
+                p2p_bind_host="127.0.0.1",
+                lib_path=lib_path,
+            ) as prefill, KVCacheClient(
+                l1_max_bytes=4 * 1024 * 1024,
+                node_id="py-decode",
+                master_endpoint=endpoint,
+                p2p_bind_host="127.0.0.1",
+                lib_path=lib_path,
+            ) as decode:
+                key = prefill.compute_prefix_key("ns", "deepseek", "bf16", [11, 22, 33, 44])
+                payload = b"python_distributed_p2p_kv_tensor" * 128
+                prefill.put(key, payload)
+
+                got, tier = decode.get(key)
+                self.assertEqual(got, payload)
+                self.assertEqual(tier, 4)  # Tier::kPeerL1 over kvcache_master + TCP P2P!
+                self.assertEqual(decode.stats().peer_p2p_hits, 1)
+
+            with urllib.request.urlopen(f"{endpoint}/metrics", timeout=2) as resp:
+                metrics_text = resp.read().decode("utf-8")
+                self.assertIn("kvcache_master_lookups_total", metrics_text)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

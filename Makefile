@@ -21,6 +21,8 @@ LIB_SRCS := \
 	src/backend/s3_backend.cpp \
 	src/backend/composite_backend.cpp \
 	src/distributed/cluster_directory.cpp \
+	src/distributed/directory_server.cpp \
+	src/distributed/http_cluster_directory.cpp \
 	src/distributed/p2p_transport.cpp \
 	src/core/kvcache_engine.cpp
 
@@ -40,15 +42,17 @@ endif
 
 LIB_STATIC := $(BUILD_DIR)/libkvcache.a
 LIB_CAPI := $(BUILD_DIR)/libkvcache_c.$(SHARED_EXT)
+MASTER_BIN := $(BUILD_DIR)/kvcache_master
 TEST_BIN := $(BUILD_DIR)/kvcache_test
 FAULT_BIN := $(BUILD_DIR)/kvcache_fault_test
 E2E_BIN := $(BUILD_DIR)/kvcache_e2e_test
 V2_BIN := $(BUILD_DIR)/kvcache_v2_test
+DIST_BIN := $(BUILD_DIR)/kvcache_dist_e2e_test
 BENCH_BIN := $(BUILD_DIR)/kvcache_bench
 
 .PHONY: all test bench clean
 
-all: $(LIB_STATIC) $(LIB_CAPI) $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(BENCH_BIN)
+all: $(LIB_STATIC) $(LIB_CAPI) $(MASTER_BIN) $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(BENCH_BIN)
 
 $(BUILD_DIR)/obj/%.o: src/%.cpp
 	@mkdir -p $(dir $@)
@@ -60,6 +64,10 @@ $(LIB_STATIC): $(LIB_OBJS)
 
 $(LIB_CAPI): $(CAPI_OBJS) $(LIB_STATIC)
 	$(CXX) $(SHARED_FLAGS) $(CXXFLAGS) -o $@ $(CAPI_OBJS) $(LIB_STATIC) $(LDFLAGS)
+
+$(MASTER_BIN): src/master/kvcache_master.cpp $(LIB_STATIC)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -o $@ src/master/kvcache_master.cpp $(LIB_STATIC) $(LDFLAGS)
 
 $(TEST_BIN): tests/kvcache_test.cpp $(LIB_STATIC) $(CAPI_OBJS)
 	@mkdir -p $(dir $@)
@@ -77,15 +85,20 @@ $(V2_BIN): tests/kvcache_v2_features_test.cpp $(LIB_STATIC) $(CAPI_OBJS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_v2_features_test.cpp $(CAPI_OBJS) $(LIB_STATIC) $(LDFLAGS)
 
+$(DIST_BIN): tests/kvcache_distributed_e2e_test.cpp $(LIB_STATIC) $(CAPI_OBJS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_distributed_e2e_test.cpp $(CAPI_OBJS) $(LIB_STATIC) $(LDFLAGS)
+
 $(BENCH_BIN): benchmarks/kvcache_bench.cpp $(LIB_STATIC)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ benchmarks/kvcache_bench.cpp $(LIB_STATIC) $(LDFLAGS)
 
-test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN)
+test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN)
 	./$(TEST_BIN)
 	./$(FAULT_BIN)
 	./$(E2E_BIN)
 	./$(V2_BIN)
+	./$(DIST_BIN)
 
 bench: $(BENCH_BIN)
 	./$(BENCH_BIN)

@@ -24,6 +24,11 @@ typedef struct kvcache_c_config_t {
     const char* l3_s3_sim_dir;     // Optional: non-empty enables S3/fos local sim backend
     const char* l3_s3_endpoint;    // Optional: non-empty enables real HTTP/SigV4 S3/fos backend
     const char* l3_s3_bucket;
+    const char* node_id;           // Optional: distributed node identifier
+    const char* master_endpoint;   // Optional: kvcache_master HTTP endpoint (enables distributed dir)
+    const char* p2p_bind_host;     // Optional: local TCP P2P bind IP (e.g. "127.0.0.1")
+    uint16_t p2p_bind_port;        // 0 = ephemeral port
+    uint32_t cluster_lease_ttl_ms; // 0 = default 15000 ms
 } kvcache_c_config_t;
 
 typedef struct kvcache_c_stats_t {

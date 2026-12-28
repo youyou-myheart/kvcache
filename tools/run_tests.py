@@ -133,6 +133,7 @@ def main() -> int:
     if args.suite in ("e2e", "all"):
         results.append(run_case("e2e_multiworker", [str(build_dir / "kvcache_e2e_test")], log_dir))
         results.append(run_case("v2_features_e2e", [str(build_dir / "kvcache_v2_test")], log_dir))
+        results.append(run_case("distributed_cluster_e2e", [str(build_dir / "kvcache_dist_e2e_test")], log_dir))
 
     # Skip Python ctypes under sanitizers because system python3 does not preload sanitizer runtime.
     if args.suite in ("python", "all") and args.sanitizer == "none":

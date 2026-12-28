@@ -21,6 +21,11 @@ class KVCacheConfig(ctypes.Structure):
         ("l3_s3_sim_dir", ctypes.c_char_p),
         ("l3_s3_endpoint", ctypes.c_char_p),
         ("l3_s3_bucket", ctypes.c_char_p),
+        ("node_id", ctypes.c_char_p),
+        ("master_endpoint", ctypes.c_char_p),
+        ("p2p_bind_host", ctypes.c_char_p),
+        ("p2p_bind_port", ctypes.c_uint16),
+        ("cluster_lease_ttl_ms", ctypes.c_uint32),
     ]
 
 
@@ -94,6 +99,11 @@ class KVCacheClient:
         l3_s3_sim_dir: Optional[str] = None,
         l3_s3_endpoint: Optional[str] = None,
         l3_s3_bucket: Optional[str] = None,
+        node_id: Optional[str] = None,
+        master_endpoint: Optional[str] = None,
+        p2p_bind_host: Optional[str] = None,
+        p2p_bind_port: int = 0,
+        cluster_lease_ttl_ms: int = 15000,
         lib_path: Optional[Path] = None,
     ):
         self._lib = ctypes.CDLL(str(lib_path or _default_lib_path()))
@@ -139,6 +149,11 @@ class KVCacheClient:
         self._cfg.l3_s3_sim_dir = _pin_str(l3_s3_sim_dir)
         self._cfg.l3_s3_endpoint = _pin_str(l3_s3_endpoint)
         self._cfg.l3_s3_bucket = _pin_str(l3_s3_bucket)
+        self._cfg.node_id = _pin_str(node_id)
+        self._cfg.master_endpoint = _pin_str(master_endpoint)
+        self._cfg.p2p_bind_host = _pin_str(p2p_bind_host)
+        self._cfg.p2p_bind_port = p2p_bind_port
+        self._cfg.cluster_lease_ttl_ms = cluster_lease_ttl_ms
 
         self._handle = ctypes.c_void_p()
         rc = self._lib.kvcache_c_create(ctypes.byref(self._cfg), ctypes.byref(self._handle))

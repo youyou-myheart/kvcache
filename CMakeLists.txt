@@ -33,6 +33,8 @@ set(KVCACHE_SOURCES
     src/backend/s3_backend.cpp
     src/backend/composite_backend.cpp
     src/distributed/cluster_directory.cpp
+    src/distributed/directory_server.cpp
+    src/distributed/http_cluster_directory.cpp
     src/distributed/p2p_transport.cpp
     src/core/kvcache_engine.cpp
 )
@@ -72,6 +74,9 @@ add_library(kvcache_c SHARED src/capi/kvcache_c.cpp)
 target_link_libraries(kvcache_c PRIVATE kvcache)
 target_include_directories(kvcache_c PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 
+add_executable(kvcache_master src/master/kvcache_master.cpp)
+target_link_libraries(kvcache_master PRIVATE kvcache)
+
 if(KVCACHE_BUILD_PYBIND)
     find_package(pybind11 REQUIRED)
     pybind11_add_module(_kvcache_ext bindings/python/pybind_kvcache.cpp)
@@ -95,6 +100,10 @@ if(KVCACHE_BUILD_TESTS)
     add_executable(kvcache_v2_test tests/kvcache_v2_features_test.cpp)
     target_link_libraries(kvcache_v2_test PRIVATE kvcache kvcache_c)
     add_test(NAME kvcache_v2_features_test COMMAND kvcache_v2_test)
+
+    add_executable(kvcache_dist_e2e_test tests/kvcache_distributed_e2e_test.cpp)
+    target_link_libraries(kvcache_dist_e2e_test PRIVATE kvcache kvcache_c)
+    add_test(NAME kvcache_distributed_e2e_test COMMAND kvcache_dist_e2e_test)
 endif()
 
 if(KVCACHE_BUILD_BENCHMARKS)

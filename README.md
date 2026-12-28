@@ -15,7 +15,9 @@
   - `ObjectStoreBackend`：内置零依赖 HTTP/1.1 + AWS SigV4 客户端，支持 Direct Object 与 Packed Coalesced Range Read（HTTP 206），无缝对接 `fos-gateway` / AWS S3 / MinIO。
   - `CompositeBackend`：支持 L3 内多后端分级编排（如 L3a FStore Blob 热共享池 + L3b S3/fos 冷归档池 + 回源晋升）。
 - **分布式协同、压缩与推理引擎生态**：
-  - **跨机 L1-to-L1 P2P 池化**：`IClusterDirectory` + `TcpP2PTransport`（预留 RDMA Verbs 一侧读钩子），实现 Prefill → Decode 跨机直拉 L1 DRAM。
+  - **分布式控制面与跨机 L1-to-L1 P2P 池化**：
+  - 轻量级独立协调服务 `kvcache_master`（`ClusterDirectoryServer`）+ `HttpClusterDirectory`：支持跨机节点心跳/租约、宕机自动摘除、BatchLookup 全局目录、`/healthz` & `/metrics` Prometheus 监控，以及实时全集群 Cache-Aware 路由（`POST /v1/route`）。
+  - `TcpP2PTransport`（预留 RDMA Verbs 一侧读钩子）：Prefill → Decode 跨进程/跨机直拉 L1 DRAM，节点宕机自动回退至 L3。
   - **PagedAttention 传输与布局转换**：`PagedTransferEngine`（支持非连续物理页 Gather/Scatter + CUDA Async Stream）、`KvCodec`（LZ-Fast 无损与分组对称 INT8 量化压缩）、`TpLayoutConverter`（TP=8 → TP=4 跨并行度头维重排）。
   - **可观测与智能路由**：Prometheus 指标导出（含 P99 分位延迟）与 `PrefixAffinityRouter`（KV 亲和+负载综合路由）。
   - **推理引擎零拷贝绑定**：Zero-Copy C ABI、`pybind11` 扩展、[vllm_connector.py](bindings/python/vllm_connector.py)（vLLM V1 KVConnector）与 [sglang_hicache_backend.py](bindings/python/sglang_hicache_backend.py)（SGLang HiCache）。
