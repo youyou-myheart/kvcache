@@ -1,0 +1,82 @@
+CXX ?= c++
+CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wpedantic -pthread -fPIC -Iinclude -Isrc
+LDFLAGS ?= -pthread
+
+BUILD_DIR := build
+
+LIB_SRCS := \
+	src/common/crc32c.cpp \
+	src/common/hash.cpp \
+	src/common/circuit_breaker.cpp \
+	src/memory/slab_pool.cpp \
+	src/memory/memory_tier.cpp \
+	src/nvme/dir_nvme_engine.cpp \
+	src/nvme/log_segment_nvme_engine.cpp \
+	src/backend/memory_backend.cpp \
+	src/backend/fstore_blob_backend.cpp \
+	src/backend/s3_backend.cpp \
+	src/backend/composite_backend.cpp \
+	src/core/kvcache_engine.cpp
+
+CAPI_SRCS := src/capi/kvcache_c.cpp
+
+LIB_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/obj/%.o,$(LIB_SRCS))
+CAPI_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/obj/%.o,$(CAPI_SRCS))
+
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+  SHARED_EXT := dylib
+  SHARED_FLAGS := -dynamiclib
+else
+  SHARED_EXT := so
+  SHARED_FLAGS := -shared
+endif
+
+LIB_STATIC := $(BUILD_DIR)/libkvcache.a
+LIB_CAPI := $(BUILD_DIR)/libkvcache_c.$(SHARED_EXT)
+TEST_BIN := $(BUILD_DIR)/kvcache_test
+FAULT_BIN := $(BUILD_DIR)/kvcache_fault_test
+E2E_BIN := $(BUILD_DIR)/kvcache_e2e_test
+BENCH_BIN := $(BUILD_DIR)/kvcache_bench
+
+.PHONY: all test bench clean
+
+all: $(LIB_STATIC) $(LIB_CAPI) $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(BENCH_BIN)
+
+$(BUILD_DIR)/obj/%.o: src/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(LIB_STATIC): $(LIB_OBJS)
+	@mkdir -p $(dir $@)
+	ar rcs $@ $^
+
+$(LIB_CAPI): $(CAPI_OBJS) $(LIB_STATIC)
+	$(CXX) $(SHARED_FLAGS) $(CXXFLAGS) -o $@ $(CAPI_OBJS) $(LIB_STATIC) $(LDFLAGS)
+
+$(TEST_BIN): tests/kvcache_test.cpp $(LIB_STATIC) $(CAPI_OBJS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_test.cpp $(CAPI_OBJS) $(LIB_STATIC) $(LDFLAGS)
+
+$(FAULT_BIN): tests/kvcache_fault_concurrency_test.cpp $(LIB_STATIC)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_fault_concurrency_test.cpp $(LIB_STATIC) $(LDFLAGS)
+
+$(E2E_BIN): tests/kvcache_e2e_test.cpp $(LIB_STATIC)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_e2e_test.cpp $(LIB_STATIC) $(LDFLAGS)
+
+$(BENCH_BIN): benchmarks/kvcache_bench.cpp $(LIB_STATIC)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -o $@ benchmarks/kvcache_bench.cpp $(LIB_STATIC) $(LDFLAGS)
+
+test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN)
+	./$(TEST_BIN)
+	./$(FAULT_BIN)
+	./$(E2E_BIN)
+
+bench: $(BENCH_BIN)
+	./$(BENCH_BIN)
+
+clean:
+	rm -rf $(BUILD_DIR)

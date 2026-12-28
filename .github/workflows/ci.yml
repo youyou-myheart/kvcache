@@ -1,0 +1,58 @@
+name: kvcache-ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kvcache-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-admission-pipeline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build python3
+
+      - name: Run 4-tier admission acceptance (Release + Gate + ASan/UBSan + TSan)
+        run: |
+          python3 -B tools/run_acceptance.py \
+            --output /tmp/kvcache-ci-acceptance \
+            --use-cmake \
+            --gate-rounds 3 \
+            --sanitizers asan+ubsan,tsan
+
+      - name: Upload acceptance report & logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kvcache-linux-acceptance
+          path: |
+            /tmp/kvcache-ci-acceptance/REPORT.md
+            /tmp/kvcache-ci-acceptance/acceptance_summary.json
+            /tmp/kvcache-ci-acceptance/logs/
+
+  macos-smoke-pipeline:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Release + ASan/UBSan suites on macOS
+        run: |
+          python3 -B tools/run_acceptance.py \
+            --output /tmp/kvcache-macos-acceptance \
+            --gate-rounds 2 \
+            --sanitizers asan+ubsan

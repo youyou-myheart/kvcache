@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Unified build & test runner for kvcache (UT, Fault/Concurrency, E2E, Python, Gate).
+
+Supports macOS (Make + auto-matched SDK) and Linux (CMake or Make), optional
+ASan+UBSan / TSan sanitizers, and JUnit XML reporting.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+
+def detect_macos_sdk() -> str | None:
+    if platform.system() != "Darwin":
+        return None
+    # Apple CLT 14.x pairs cleanly with MacOSX13.3.sdk when newer MacOSX15.x SDK is also installed.
+    candidate = Path("/Library/Developer/CommandLineTools/SDKs/MacOSX13.3.sdk")
+    if candidate.exists():
+        try:
+            ver = subprocess.run(["c++", "--version"], capture_output=True, text=True, check=False).stdout
+            if "clang version 14." in ver:
+                return str(candidate)
+        except OSError:
+            pass
+    return os.environ.get("SDKROOT")
+
+
+def sanitizer_flags(san: str) -> tuple[str, str]:
+    if san == "none":
+        return "-O2", ""
+    if san == "asan+ubsan":
+        f = "-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer"
+        return f, "-fsanitize=address,undefined"
+    if san == "tsan":
+        f = "-O1 -g -fsanitize=thread -fno-omit-frame-pointer"
+        return f, "-fsanitize=thread"
+    raise ValueError(f"Unsupported sanitizer: {san}")
+
+
+def pick_python_for_dylib() -> str:
+    # Prefer native arm64 /usr/bin/python3 on Apple Silicon if current interpreter is x86_64.
+    if platform.system() == "Darwin" and Path("/usr/bin/python3").exists():
+        return "/usr/bin/python3"
+    return sys.executable
+
+
+def build_project(root: Path, build_dir: Path, sanitizer: str, use_cmake: bool) -> None:
+    opt_flags, ld_san = sanitizer_flags(sanitizer)
+    env = os.environ.copy()
+    sdk = detect_macos_sdk()
+    if sdk:
+        env["SDKROOT"] = sdk
+
+    if use_cmake and shutil.which("cmake"):
+        cfg_cmd = [
+            "cmake", "-S", str(root), "-B", str(build_dir),
+            f"-DCMAKE_CXX_FLAGS={opt_flags}",
+            f"-DCMAKE_EXE_LINKER_FLAGS={ld_san}",
+            f"-DCMAKE_SHARED_LINKER_FLAGS={ld_san}",
+        ]
+        subprocess.run(cfg_cmd, env=env, check=True)
+        subprocess.run(["cmake", "--build", str(build_dir), "-j"], env=env, check=True)
+    else:
+        sysroot_flag = f"-isysroot {sdk}" if sdk else ""
+        cxxflags = f"-std=c++20 {opt_flags} {sysroot_flag} -Wall -Wextra -Wpedantic -pthread -fPIC -Iinclude -Isrc".strip()
+        ldflags = f"{ld_san} {sysroot_flag} -pthread".strip()
+        cmd = [
+            "make", "-C", str(root),
+            f"BUILD_DIR={build_dir}",
+            f"CXXFLAGS={cxxflags}",
+            f"LDFLAGS={ldflags}",
+            "all",
+        ]
+        subprocess.run(cmd, env=env, check=True)
+
+
+def run_case(name: str, cmd: list[str], log_dir: Path, env: dict | None = None, timeout: int = 300) -> dict:
+    t0 = time.monotonic()
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+    elapsed = round(time.monotonic() - t0, 3)
+    log_path = log_dir / f"{name}.log"
+    log_path.write_text(proc.stdout + proc.stderr)
+    ok = proc.returncode == 0
+    print(f"[{'PASS' if ok else 'FAIL'}] {name} ({elapsed}s) -> {log_path}", flush=True)
+    if not ok:
+        print(proc.stdout[-1500:] + proc.stderr[-1500:], file=sys.stderr)
+    return {"name": name, "passed": ok, "elapsed": elapsed, "returncode": proc.returncode, "log": str(log_path)}
+
+
+def write_junit(results: list[dict], out_path: Path) -> None:
+    suite = ET.Element("testsuite", name="kvcache", tests=str(len(results)),
+                       failures=str(sum(1 for r in results if not r["passed"])))
+    for r in results:
+        tc = ET.SubElement(suite, "testcase", name=r["name"], time=str(r["elapsed"]))
+        if not r["passed"]:
+            ET.SubElement(tc, "failure", message=f"exit code {r['returncode']}")
+    ET.ElementTree(suite).write(out_path, encoding="utf-8", xml_declaration=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-dir", type=Path, default=Path("build"))
+    parser.add_argument("--suite", choices=("unit", "fault", "e2e", "python", "gate", "all"), default="all")
+    parser.add_argument("--sanitizer", choices=("none", "asan+ubsan", "tsan"), default="none")
+    parser.add_argument("--skip-build", action="store_true")
+    parser.add_argument("--use-cmake", action="store_true")
+    parser.add_argument("--gate-rounds", type=int, default=3)
+    args = parser.parse_args()
+
+    root = Path(__file__).resolve().parents[1]
+    build_dir = args.build_dir if args.build_dir.is_absolute() else (root / args.build_dir)
+    log_dir = build_dir / "test-results"
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    if not args.skip_build:
+        build_project(root, build_dir, args.sanitizer, args.use_cmake)
+
+    results = []
+    if args.suite in ("unit", "all"):
+        results.append(run_case("unit_core", [str(build_dir / "kvcache_test")], log_dir))
+
+    if args.suite in ("fault", "all"):
+        results.append(run_case("fault_concurrency", [str(build_dir / "kvcache_fault_test")], log_dir))
+
+    if args.suite in ("e2e", "all"):
+        results.append(run_case("e2e_multiworker", [str(build_dir / "kvcache_e2e_test")], log_dir))
+
+    # Skip Python ctypes under sanitizers because system python3 does not preload sanitizer runtime.
+    if args.suite in ("python", "all") and args.sanitizer == "none":
+        ext = "dylib" if platform.system() == "Darwin" else "so"
+        py_env = os.environ.copy()
+        py_env["KVCACHE_C_LIB"] = str(build_dir / f"libkvcache_c.{ext}")
+        results.append(run_case(
+            "e2e_python_capi",
+            [pick_python_for_dylib(), "-B", str(root / "tests" / "test_python_e2e.py")],
+            log_dir,
+            env=py_env,
+        ))
+
+    if args.suite == "gate":
+        gate_dir = log_dir / "gate"
+        results.append(run_case(
+            "perf_admission_gate",
+            [
+                sys.executable, "-B", str(root / "benchmarks" / "kvcache_acceptance_gate.py"),
+                "--bench-bin", str(build_dir / "kvcache_bench"),
+                "--rounds", str(args.gate_rounds),
+                "--output-dir", str(gate_dir),
+            ],
+            log_dir,
+        ))
+
+    write_junit(results, log_dir / "junit.xml")
+    passed = all(r["passed"] for r in results)
+    print(f"\nSuite '{args.suite}' (sanitizer={args.sanitizer}): "
+          f"{'PASSED' if passed else 'FAILED'} ({sum(r['passed'] for r in results)}/{len(results)})")
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,85 @@
+cmake_minimum_required(VERSION 3.20)
+project(kvcache VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+option(KVCACHE_BUILD_TESTS "Build kvcache unit and integration tests" ON)
+option(KVCACHE_BUILD_BENCHMARKS "Build kvcache benchmarks" ON)
+option(KVCACHE_ENABLE_FSTORE "Enable native FStore Blob/FMeta backend" OFF)
+option(KVCACHE_ENABLE_S3 "Enable libcurl/S3 HTTP backend" OFF)
+option(KVCACHE_ENABLE_IO_URING "Enable Linux io_uring for L2 NVMe engine" OFF)
+option(KVCACHE_ENABLE_CUDA "Enable CUDA pinned host memory allocation" OFF)
+
+find_package(Threads REQUIRED)
+
+set(KVCACHE_SOURCES
+    src/common/crc32c.cpp
+    src/common/hash.cpp
+    src/common/circuit_breaker.cpp
+    src/memory/slab_pool.cpp
+    src/memory/memory_tier.cpp
+    src/nvme/dir_nvme_engine.cpp
+    src/nvme/log_segment_nvme_engine.cpp
+    src/backend/memory_backend.cpp
+    src/backend/fstore_blob_backend.cpp
+    src/backend/s3_backend.cpp
+    src/backend/composite_backend.cpp
+    src/core/kvcache_engine.cpp
+)
+
+add_library(kvcache STATIC ${KVCACHE_SOURCES})
+target_include_directories(kvcache
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(kvcache PUBLIC Threads::Threads)
+
+if(KVCACHE_ENABLE_FSTORE)
+    target_compile_definitions(kvcache PUBLIC KVCACHE_HAS_FSTORE=1)
+    if(DEFINED FSTORE_SOURCE_DIR AND DEFINED FSTORE_BUILD_DIR)
+        target_include_directories(kvcache PRIVATE "${FSTORE_SOURCE_DIR}/src")
+        target_link_directories(kvcache PRIVATE "${FSTORE_BUILD_DIR}")
+    endif()
+endif()
+
+if(KVCACHE_ENABLE_S3)
+    target_compile_definitions(kvcache PUBLIC KVCACHE_HAS_S3=1)
+endif()
+
+if(KVCACHE_ENABLE_IO_URING)
+    target_compile_definitions(kvcache PUBLIC KVCACHE_HAS_IO_URING=1)
+endif()
+
+if(KVCACHE_ENABLE_CUDA)
+    target_compile_definitions(kvcache PUBLIC KVCACHE_HAS_CUDA=1)
+endif()
+
+add_library(kvcache_c SHARED src/capi/kvcache_c.cpp)
+target_link_libraries(kvcache_c PRIVATE kvcache)
+target_include_directories(kvcache_c PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+
+if(KVCACHE_BUILD_TESTS)
+    enable_testing()
+    add_executable(kvcache_test tests/kvcache_test.cpp)
+    target_link_libraries(kvcache_test PRIVATE kvcache kvcache_c)
+    add_test(NAME kvcache_unit_test COMMAND kvcache_test)
+
+    add_executable(kvcache_fault_test tests/kvcache_fault_concurrency_test.cpp)
+    target_link_libraries(kvcache_fault_test PRIVATE kvcache)
+    add_test(NAME kvcache_fault_concurrency_test COMMAND kvcache_fault_test)
+
+    add_executable(kvcache_e2e_test tests/kvcache_e2e_test.cpp)
+    target_link_libraries(kvcache_e2e_test PRIVATE kvcache)
+    add_test(NAME kvcache_e2e_test COMMAND kvcache_e2e_test)
+endif()
+
+if(KVCACHE_BUILD_BENCHMARKS)
+    add_executable(kvcache_bench benchmarks/kvcache_bench.cpp)
+    target_link_libraries(kvcache_bench PRIVATE kvcache)
+endif()
