@@ -78,6 +78,8 @@ enum class Tier : std::uint8_t {
     kL1Memory = 1,
     kL2Nvme = 2,
     kL3Backend = 3,
+    kPeerL1 = 4,      // Remote peer node L1 DRAM via P2P / RDMA
+    kShmL1 = 5,       // Same-host multi-process POSIX shared memory L1
 };
 
 // 256-bit immutable content-addressed KVCache block key.
@@ -197,6 +199,8 @@ public:
 
 struct EngineStats {
     std::uint64_t l1_hits = 0;
+    std::uint64_t shm_hits = 0;
+    std::uint64_t peer_p2p_hits = 0;
     std::uint64_t l2_hits = 0;
     std::uint64_t l3_hits = 0;
     std::uint64_t misses = 0;
@@ -206,12 +210,14 @@ struct EngineStats {
     std::uint64_t l2_used_bytes = 0;
     std::uint64_t l2_entries = 0;
     std::uint64_t l2_reclaims = 0;
+    std::uint64_t l2_reinsertions = 0;
     std::uint64_t l2_writes = 0;
     std::uint64_t l3_writes = 0;
     std::uint64_t write_dropped = 0;
     std::uint64_t crc_mismatches = 0;
     std::uint64_t singleflight_dedup = 0;
     std::uint64_t negative_cache_hits = 0;
+    std::uint64_t compressed_bytes_saved = 0;
     bool l3_circuit_open = false;
 };
 

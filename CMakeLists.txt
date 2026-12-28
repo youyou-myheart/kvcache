@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(kvcache VERSION 0.1.0 LANGUAGES C CXX)
+project(kvcache VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -9,9 +9,10 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 option(KVCACHE_BUILD_TESTS "Build kvcache unit and integration tests" ON)
 option(KVCACHE_BUILD_BENCHMARKS "Build kvcache benchmarks" ON)
 option(KVCACHE_ENABLE_FSTORE "Enable native FStore Blob/FMeta backend" OFF)
-option(KVCACHE_ENABLE_S3 "Enable libcurl/S3 HTTP backend" OFF)
 option(KVCACHE_ENABLE_IO_URING "Enable Linux io_uring for L2 NVMe engine" OFF)
-option(KVCACHE_ENABLE_CUDA "Enable CUDA pinned host memory allocation" OFF)
+option(KVCACHE_ENABLE_CUDA "Enable CUDA pinned host memory & stream transfer" OFF)
+option(KVCACHE_ENABLE_RDMA "Enable RDMA Verbs P2P transport" OFF)
+option(KVCACHE_BUILD_PYBIND "Build pybind11 zero-copy Python extension" OFF)
 
 find_package(Threads REQUIRED)
 
@@ -19,14 +20,20 @@ set(KVCACHE_SOURCES
     src/common/crc32c.cpp
     src/common/hash.cpp
     src/common/circuit_breaker.cpp
+    src/common/metrics.cpp
+    src/codec/kv_codec.cpp
+    src/transfer/transfer_engine.cpp
     src/memory/slab_pool.cpp
     src/memory/memory_tier.cpp
+    src/memory/shm_slab_pool.cpp
     src/nvme/dir_nvme_engine.cpp
     src/nvme/log_segment_nvme_engine.cpp
     src/backend/memory_backend.cpp
     src/backend/fstore_blob_backend.cpp
     src/backend/s3_backend.cpp
     src/backend/composite_backend.cpp
+    src/distributed/cluster_directory.cpp
+    src/distributed/p2p_transport.cpp
     src/core/kvcache_engine.cpp
 )
 
@@ -48,21 +55,28 @@ if(KVCACHE_ENABLE_FSTORE)
     endif()
 endif()
 
-if(KVCACHE_ENABLE_S3)
-    target_compile_definitions(kvcache PUBLIC KVCACHE_HAS_S3=1)
-endif()
-
 if(KVCACHE_ENABLE_IO_URING)
     target_compile_definitions(kvcache PUBLIC KVCACHE_HAS_IO_URING=1)
+    target_link_libraries(kvcache PUBLIC uring)
 endif()
 
 if(KVCACHE_ENABLE_CUDA)
     target_compile_definitions(kvcache PUBLIC KVCACHE_HAS_CUDA=1)
 endif()
 
+if(KVCACHE_ENABLE_RDMA)
+    target_compile_definitions(kvcache PUBLIC KVCACHE_HAS_RDMA=1)
+endif()
+
 add_library(kvcache_c SHARED src/capi/kvcache_c.cpp)
 target_link_libraries(kvcache_c PRIVATE kvcache)
 target_include_directories(kvcache_c PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+
+if(KVCACHE_BUILD_PYBIND)
+    find_package(pybind11 REQUIRED)
+    pybind11_add_module(_kvcache_ext bindings/python/pybind_kvcache.cpp)
+    target_link_libraries(_kvcache_ext PRIVATE kvcache)
+endif()
 
 if(KVCACHE_BUILD_TESTS)
     enable_testing()
@@ -77,6 +91,10 @@ if(KVCACHE_BUILD_TESTS)
     add_executable(kvcache_e2e_test tests/kvcache_e2e_test.cpp)
     target_link_libraries(kvcache_e2e_test PRIVATE kvcache)
     add_test(NAME kvcache_e2e_test COMMAND kvcache_e2e_test)
+
+    add_executable(kvcache_v2_test tests/kvcache_v2_features_test.cpp)
+    target_link_libraries(kvcache_v2_test PRIVATE kvcache kvcache_c)
+    add_test(NAME kvcache_v2_features_test COMMAND kvcache_v2_test)
 endif()
 
 if(KVCACHE_BUILD_BENCHMARKS)

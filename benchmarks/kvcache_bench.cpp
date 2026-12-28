@@ -1,7 +1,10 @@
 #include "kvcache/backend.hpp"
+#include "kvcache/codec.hpp"
+#include "kvcache/distributed.hpp"
 #include "kvcache/kvcache.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <iomanip>
@@ -30,9 +33,9 @@ int main(int argc, char** argv) {
     const std::size_t kBlockBytes = block_kib * 1024;
     const std::size_t kNumBlocks = num_blocks;
 
-    auto tmp = std::filesystem::temp_directory_path() /
-               ("kvcache_bench_" +
-                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const std::string uniq =
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    auto tmp = std::filesystem::temp_directory_path() / ("kvcache_bench_" + uniq);
     std::filesystem::remove_all(tmp);
     std::filesystem::create_directories(tmp);
 
@@ -44,7 +47,7 @@ int main(int argc, char** argv) {
     EngineConfig cfg;
     cfg.l1.max_bytes = std::max<std::size_t>(kNumBlocks * kBlockBytes * 4, 256ULL * 1024ULL * 1024ULL);
     cfg.l2.engine = NvmeEngineType::kLogSegment;
-    cfg.l2.dir_path = (tmp / "nvme").string();
+    cfg.l2.dir_paths = {(tmp / "nvme0").string(), (tmp / "nvme1").string()};  // 2-disk striped L2
     cfg.l2.segment_bytes = 32ULL * 1024ULL * 1024ULL;
     cfg.l2.max_bytes = std::max<std::size_t>(kNumBlocks * kBlockBytes * 2, 128ULL * 1024ULL * 1024ULL);
     cfg.write_policy = WritePolicy::kAsyncWriteBehind;
@@ -83,7 +86,7 @@ int main(int argc, char** argv) {
     auto t4 = std::chrono::steady_clock::now();
     const double l1_sec = std::chrono::duration<double>(t4 - t3).count();
 
-    // 3. L2 NVMe Get throughput
+    // 3. L2 2-Disk Striped NVMe Get throughput
     eng->ClearL1();
     auto t5 = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < kNumBlocks; ++i) {
@@ -111,6 +114,94 @@ int main(int argc, char** argv) {
     auto t8 = std::chrono::steady_clock::now();
     const double l3_sec = std::chrono::duration<double>(t8 - t7).count();
 
+    // 5. Same-Host SHM L1 Get benchmark (64 blocks x 64 KiB = 4 MiB)
+    const std::size_t kShmBlocks = 64;
+    const std::size_t kShmBlockBytes = 64 * 1024;
+    const std::string shm_name = "bench_shm_" + uniq;
+    EngineConfig shm_cfg;
+    shm_cfg.l1.max_bytes = 64 * 1024 * 1024;
+    shm_cfg.l1.num_shards = 8;
+    shm_cfg.l1.shm_name = shm_name;
+    shm_cfg.l1.shm_max_bytes = 16 * 1024 * 1024;
+    shm_cfg.l1.shm_slot_bytes = kShmBlockBytes;
+    auto shm_w1 = KVCacheEngine::Create(shm_cfg).value();
+    auto shm_w2 = KVCacheEngine::Create(shm_cfg).value();
+    std::vector<BlockKey> shm_keys;
+    shm_keys.reserve(kShmBlocks);
+    for (std::size_t i = 0; i < kShmBlocks; ++i) {
+        shm_keys.push_back(HashStringToBlockKey("shm_b_" + std::to_string(i)));
+        auto b = shm_w1->AllocateBuffer(kShmBlockBytes).value();
+        std::memset(b.data(), static_cast<int>(i), kShmBlockBytes);
+        (void)shm_w1->Put(shm_keys.back(), std::move(b));
+    }
+    auto ts0 = std::chrono::steady_clock::now();
+    for (std::size_t i = 0; i < kShmBlocks; ++i) {
+        auto r = shm_w2->Get(shm_keys[i]);
+        if (!r.status.ok() || r.source_tier != Tier::kShmL1) {
+            std::cerr << "Unexpected SHM miss\n";
+            return 1;
+        }
+    }
+    auto ts1 = std::chrono::steady_clock::now();
+    const double shm_sec = std::chrono::duration<double>(ts1 - ts0).count();
+    const double shm_mib = static_cast<double>(kShmBlocks * kShmBlockBytes) / (1024.0 * 1024.0);
+
+    // 6. Cross-Node TCP P2P L1-to-L1 Fetch benchmark (64 blocks x 256 KiB = 16 MiB)
+    const std::size_t kP2PBlocks = 64;
+    auto dir = CreateInMemoryClusterDirectory();
+    auto p2p_a = CreateTcpP2PTransport("127.0.0.1", 0).value();
+    auto p2p_b = CreateTcpP2PTransport("127.0.0.1", 0).value();
+    EngineConfig p2p_cfg_a;
+    p2p_cfg_a.node_id = "bench-prefill";
+    p2p_cfg_a.l1.max_bytes = std::max<std::size_t>(kP2PBlocks * kBlockBytes * 4, 128ULL * 1024ULL * 1024ULL);
+    p2p_cfg_a.l1.num_shards = 8;
+    auto node_a = KVCacheEngine::Create(p2p_cfg_a, nullptr, dir, p2p_a).value();
+    EngineConfig p2p_cfg_b;
+    p2p_cfg_b.node_id = "bench-decode";
+    p2p_cfg_b.l1.max_bytes = std::max<std::size_t>(kP2PBlocks * kBlockBytes * 4, 128ULL * 1024ULL * 1024ULL);
+    p2p_cfg_b.l1.num_shards = 8;
+    auto node_b = KVCacheEngine::Create(p2p_cfg_b, nullptr, dir, p2p_b).value();
+
+    std::vector<BlockKey> p2p_keys;
+    p2p_keys.reserve(kP2PBlocks);
+    for (std::size_t i = 0; i < kP2PBlocks; ++i) {
+        p2p_keys.push_back(HashStringToBlockKey("p2p_b_" + std::to_string(i)));
+        auto b = node_a->AllocateBuffer(kBlockBytes).value();
+        std::memset(b.data(), static_cast<int>(i), kBlockBytes);
+        (void)node_a->Put(p2p_keys.back(), std::move(b));
+    }
+    auto tp0 = std::chrono::steady_clock::now();
+    for (std::size_t i = 0; i < kP2PBlocks; ++i) {
+        auto r = node_b->Get(p2p_keys[i]);
+        if (!r.status.ok() || r.source_tier != Tier::kPeerL1) {
+            std::cerr << "Unexpected P2P miss\n";
+            return 1;
+        }
+    }
+    auto tp1 = std::chrono::steady_clock::now();
+    const double p2p_sec = std::chrono::duration<double>(tp1 - tp0).count();
+    const double p2p_mib = static_cast<double>(kP2PBlocks * kBlockBytes) / (1024.0 * 1024.0);
+
+    // 7. INT8 Quantization Codec throughput & compression ratio (4 MiB float32 KV)
+    std::vector<float> raw_floats(1024 * 1024);
+    for (std::size_t i = 0; i < raw_floats.size(); ++i) {
+        raw_floats[i] = std::sin(static_cast<float>(i) * 0.01f) * 2.0f;
+    }
+    std::span<const std::byte> fspan(reinterpret_cast<const std::byte*>(raw_floats.data()),
+                                     raw_floats.size() * sizeof(float));
+    auto tc0 = std::chrono::steady_clock::now();
+    auto enc = KvCodec::Compress(fspan, CompressionType::kInt8Quant, 64).value();
+    auto dec = KvCodec::Decompress(enc).value();
+    auto tc1 = std::chrono::steady_clock::now();
+    if (dec.size() != fspan.size()) {
+        std::cerr << "Codec round-trip size mismatch\n";
+        return 1;
+    }
+    const double codec_sec = std::chrono::duration<double>(tc1 - tc0).count();
+    const double codec_mib = static_cast<double>(fspan.size()) / (1024.0 * 1024.0);
+    const double codec_int8_ratio = static_cast<double>(fspan.size()) / static_cast<double>(enc.size());
+    const double codec_int8_mib_s = codec_mib / codec_sec;
+
     const double total_mib = static_cast<double>(kNumBlocks * kBlockBytes) / (1024.0 * 1024.0);
     const double l1_put_mib_s = total_mib / put_sec;
     const double l1_put_us = put_sec * 1e6 / static_cast<double>(kNumBlocks);
@@ -121,6 +212,10 @@ int main(int argc, char** argv) {
     const double l2_get_us = l2_sec * 1e6 / static_cast<double>(kNumBlocks);
     const double l3_get_mib_s = total_mib / l3_sec;
     const double l3_get_us = l3_sec * 1e6 / static_cast<double>(kNumBlocks);
+    const double shm_get_mib_s = shm_mib / shm_sec;
+    const double shm_get_us = shm_sec * 1e6 / static_cast<double>(kShmBlocks);
+    const double p2p_get_mib_s = p2p_mib / p2p_sec;
+    const double p2p_get_us = p2p_sec * 1e6 / static_cast<double>(kP2PBlocks);
 
     std::cout << std::fixed << std::setprecision(3);
     if (json_mode) {
@@ -136,18 +231,33 @@ int main(int argc, char** argv) {
                   << "\"l2_get_mib_s\":" << l2_get_mib_s << ","
                   << "\"l2_get_us\":" << l2_get_us << ","
                   << "\"l3_get_mib_s\":" << l3_get_mib_s << ","
-                  << "\"l3_get_us\":" << l3_get_us
+                  << "\"l3_get_us\":" << l3_get_us << ","
+                  << "\"shm_get_mib_s\":" << shm_get_mib_s << ","
+                  << "\"shm_get_us\":" << shm_get_us << ","
+                  << "\"p2p_get_mib_s\":" << p2p_get_mib_s << ","
+                  << "\"p2p_get_us\":" << p2p_get_us << ","
+                  << "\"codec_int8_mib_s\":" << codec_int8_mib_s << ","
+                  << "\"codec_int8_ratio\":" << codec_int8_ratio
                   << "}\n";
     } else {
-        std::cout << "=== kvcache Benchmark (" << kNumBlocks << " x " << block_kib
+        std::cout << "=== kvcache v2 Benchmark (" << kNumBlocks << " x " << block_kib
                   << " KiB = " << total_mib << " MiB) ===\n";
         std::cout << "  L1 Hot-Path Put (async): " << l1_put_mib_s << " MiB/s (" << l1_put_us << " us/block)\n";
         std::cout << "  L1+L2+L3 Flush Complete: " << flush_mib_s << " MiB/s\n";
         std::cout << "  L1 DRAM Zero-Copy Get  : " << l1_get_mib_s << " MiB/s (" << l1_get_us << " us/block)\n";
-        std::cout << "  L2 NVMe Segment Get    : " << l2_get_mib_s << " MiB/s (" << l2_get_us << " us/block)\n";
+        std::cout << "  L2 2-Disk Striped Get  : " << l2_get_mib_s << " MiB/s (" << l2_get_us << " us/block)\n";
         std::cout << "  L3 FStoreBlob Get      : " << l3_get_mib_s << " MiB/s (" << l3_get_us << " us/block)\n";
+        std::cout << "  SHM Shared L1 Get      : " << shm_get_mib_s << " MiB/s (" << shm_get_us << " us/block)\n";
+        std::cout << "  TCP P2P L1-to-L1 Fetch : " << p2p_get_mib_s << " MiB/s (" << p2p_get_us << " us/block)\n";
+        std::cout << "  INT8 Quant Codec       : " << codec_int8_mib_s << " MiB/s (ratio=" << codec_int8_ratio << "x)\n";
     }
 
-    std::filesystem::remove_all(tmp);
+    node_a.reset();
+    node_b.reset();
+    shm_w1.reset();
+    shm_w2.reset();
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::remove(std::filesystem::temp_directory_path() / ("kvcache_shm_" + shm_name), ec);
     return 0;
 }

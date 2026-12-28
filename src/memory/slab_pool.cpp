@@ -4,15 +4,42 @@
 #include <cstdlib>
 #include <new>
 
+#if defined(KVCACHE_HAS_CUDA)
+#include <cuda_runtime.h>
+#endif
+
 namespace kvcache::internal {
 namespace {
 
-void* AllocAligned(std::size_t alignment, std::size_t size) {
+void* AllocAligned(std::size_t alignment, std::size_t size, bool cuda_pinned) {
+#if defined(KVCACHE_HAS_CUDA)
+    if (cuda_pinned) {
+        void* ptr = nullptr;
+        if (cudaHostAlloc(&ptr, size, cudaHostAllocDefault) == cudaSuccess) {
+            return ptr;
+        }
+    }
+#else
+    (void)cuda_pinned;
+#endif
     void* ptr = nullptr;
     if (posix_memalign(&ptr, alignment, size) != 0) {
         return nullptr;
     }
     return ptr;
+}
+
+void FreeAligned(void* ptr, bool cuda_pinned) {
+    if (!ptr) return;
+#if defined(KVCACHE_HAS_CUDA)
+    if (cuda_pinned) {
+        cudaFreeHost(ptr);
+        return;
+    }
+#else
+    (void)cuda_pinned;
+#endif
+    std::free(ptr);
 }
 
 }  // namespace
@@ -23,7 +50,6 @@ AlignedSlabPool::AlignedSlabPool(std::size_t max_bytes,
     : max_bytes_(std::max<std::size_t>(max_bytes, 4096)),
       alignment_(std::max<std::size_t>(alignment, sizeof(void*))),
       use_cuda_pinned_(use_cuda_pinned) {
-    // Ensure alignment is a power of two.
     std::size_t pow2 = 64;
     while (pow2 < alignment_) pow2 <<= 1;
     alignment_ = pow2;
@@ -33,7 +59,7 @@ AlignedSlabPool::~AlignedSlabPool() {
     std::lock_guard<std::mutex> lock(mu_);
     for (auto& [size, list] : free_lists_) {
         for (void* ptr : list) {
-            std::free(ptr);
+            FreeAligned(ptr, use_cuda_pinned_);
         }
     }
     free_lists_.clear();
@@ -41,8 +67,6 @@ AlignedSlabPool::~AlignedSlabPool() {
 
 std::size_t AlignedSlabPool::RoundUpSlabSize(std::size_t bytes) const noexcept {
     if (bytes == 0) return alignment_;
-    // Round up to alignment multiple; for small sizes round to power-of-two pages
-    // to maximize freelist hit rate.
     const std::size_t aligned = ((bytes + alignment_ - 1) / alignment_) * alignment_;
     if (aligned <= 64 * 1024) {
         std::size_t p = alignment_;
@@ -70,7 +94,7 @@ StatusOr<BufferHandle> AlignedSlabPool::Allocate(std::size_t bytes) {
     }
 
     if (!raw) {
-        raw = AllocAligned(alignment_, slab_size);
+        raw = AllocAligned(alignment_, slab_size, use_cuda_pinned_);
         if (!raw) {
             return Status::ResourceExhausted("failed to allocate aligned slab memory");
         }
@@ -85,11 +109,12 @@ StatusOr<BufferHandle> AlignedSlabPool::Allocate(std::size_t bytes) {
     backing->cuda_pinned = use_cuda_pinned_;
 
     std::weak_ptr<AlignedSlabPool> weak_pool = shared_from_this();
-    backing->deleter = [weak_pool, slab_size](void* p) {
+    const bool pinned = use_cuda_pinned_;
+    backing->deleter = [weak_pool, slab_size, pinned](void* p) {
         if (auto pool = weak_pool.lock()) {
             pool->ReturnSlab(p, slab_size);
         } else {
-            std::free(p);
+            FreeAligned(p, pinned);
         }
     };
 
@@ -100,7 +125,6 @@ void AlignedSlabPool::ReturnSlab(void* ptr, std::size_t slab_size) {
     if (!ptr) return;
     in_use_bytes_.fetch_sub(slab_size, std::memory_order_relaxed);
 
-    // Keep cached free slabs bounded to half of pool capacity.
     const std::size_t max_cached = std::max<std::size_t>(max_bytes_ / 2, slab_size * 4);
     if (cached_free_bytes_.load(std::memory_order_relaxed) + slab_size <= max_cached) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -108,7 +132,7 @@ void AlignedSlabPool::ReturnSlab(void* ptr, std::size_t slab_size) {
         cached_free_bytes_.fetch_add(slab_size, std::memory_order_relaxed);
         return;
     }
-    std::free(ptr);
+    FreeAligned(ptr, use_cuda_pinned_);
 }
 
 }  // namespace kvcache::internal

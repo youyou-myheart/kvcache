@@ -2,12 +2,14 @@
 
 #include "common/circuit_breaker.hpp"
 #include "memory/memory_tier.hpp"
+#include "memory/shm_slab_pool.hpp"
 #include "memory/slab_pool.hpp"
 #include "nvme/nvme_engine.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <future>
 #include <mutex>
@@ -45,7 +47,6 @@ public:
         if (capacity_ == 0 || ttl_.count() == 0) return;
         std::lock_guard<std::mutex> lock(mu_);
         if (map_.size() >= capacity_) {
-            // Cheap bounded reset to avoid O(N) scan under lock.
             map_.clear();
         }
         map_[key] = std::chrono::steady_clock::now() + ttl_;
@@ -128,17 +129,13 @@ private:
             {
                 std::unique_lock<std::mutex> lock(mu_);
                 cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
-                if (stopping_ && queue_.empty()) {
-                    return;
-                }
+                if (stopping_ && queue_.empty()) return;
                 task = std::move(queue_.front());
                 queue_.pop_front();
                 ++active_workers_;
             }
 
-            if (handler_) {
-                handler_(std::move(task));
-            }
+            if (handler_) handler_(std::move(task));
 
             {
                 std::lock_guard<std::mutex> lock(mu_);
@@ -168,22 +165,29 @@ struct KVCacheEngine::Impl {
     EngineConfig config;
     std::shared_ptr<internal::AlignedSlabPool> slab_pool;
     std::unique_ptr<internal::MemoryTier> l1;
+    std::unique_ptr<internal::ShmMemoryTier> shm_l1;
     std::unique_ptr<internal::INvmeEngine> l2;
     std::shared_ptr<IStorageBackend> l3;
+    std::shared_ptr<IClusterDirectory> cluster_dir;
+    std::shared_ptr<IP2PTransport> p2p;
     std::unique_ptr<internal::CircuitBreaker> l3_cb;
     std::unique_ptr<NegativeCache> neg_cache;
     std::unique_ptr<BoundedWorkerPool> l2_pool;
     std::unique_ptr<BoundedWorkerPool> l3_pool;
 
-    // Singleflight table to deduplicate concurrent L2/L3 loads for the same key.
+    LatencyTracker l1_latency;
+    LatencyTracker l2_latency;
+    LatencyTracker l3_latency;
+
     struct InFlight {
         std::shared_future<GetResult> future;
     };
     std::mutex sf_mu;
     std::unordered_map<BlockKey, InFlight, BlockKeyHash> in_flight;
 
-    // Counters
     std::atomic<std::uint64_t> l1_hits{0};
+    std::atomic<std::uint64_t> shm_hits{0};
+    std::atomic<std::uint64_t> peer_p2p_hits{0};
     std::atomic<std::uint64_t> l2_hits{0};
     std::atomic<std::uint64_t> l3_hits{0};
     std::atomic<std::uint64_t> misses{0};
@@ -193,6 +197,7 @@ struct KVCacheEngine::Impl {
     std::atomic<std::uint64_t> crc_mismatches{0};
     std::atomic<std::uint64_t> singleflight_dedup{0};
     std::atomic<std::uint64_t> negative_cache_hits{0};
+    std::atomic<std::uint64_t> compressed_bytes_saved{0};
     std::atomic<bool> shutdown_called{false};
 
     Status Init() {
@@ -207,7 +212,15 @@ struct KVCacheEngine::Impl {
             config.pipeline.circuit_breaker_failure_threshold,
             config.pipeline.circuit_breaker_reset_ms);
 
-        // Initialize L2 NVMe engine if configured.
+        // Optional same-host multi-process SHM L1 pool.
+        if (!config.l1.shm_name.empty()) {
+            auto r = internal::ShmMemoryTier::Open(
+                config.l1.shm_name, config.l1.shm_max_bytes, config.l1.shm_slot_bytes);
+            if (!r.ok()) return r.status();
+            shm_l1 = std::move(r).value();
+        }
+
+        // Optional L2 NVMe engine.
         if (config.l2.engine == NvmeEngineType::kLogSegment) {
             auto r = internal::CreateLogSegmentNvmeEngine(config.l2);
             if (!r.ok()) return r.status();
@@ -218,7 +231,6 @@ struct KVCacheEngine::Impl {
             l2 = std::move(r).value();
         }
 
-        // Start background workers for L2 / L3.
         if (l2) {
             l2_pool = std::make_unique<BoundedWorkerPool>(
                 config.pipeline.l2_worker_threads,
@@ -234,27 +246,68 @@ struct KVCacheEngine::Impl {
                 &write_dropped);
         }
 
-        // Initialize L1 MemoryTier with eviction-spill hook if requested.
-        internal::MemoryTier::EvictionCallback evict_cb = nullptr;
-        if (config.write_policy == WritePolicy::kEvictionSpill) {
-            evict_cb = [this](const BlockKey& k, BufferHandle buf) {
-                if (l2_pool) {
-                    l2_pool->Enqueue(PendingTask{k, buf, {}});
-                } else if (l3_pool) {
-                    l3_pool->Enqueue(PendingTask{k, buf, {}});
+        // L1 eviction hook: deregister from cluster directory + spill if configured.
+        internal::MemoryTier::EvictionCallback evict_cb =
+            [this](const BlockKey& k, BufferHandle buf) {
+                if (cluster_dir) {
+                    (void)cluster_dir->UnregisterBlock(k, config.node_id);
+                }
+                if (config.write_policy == WritePolicy::kEvictionSpill) {
+                    if (l2_pool) {
+                        l2_pool->Enqueue(PendingTask{k, buf, {}});
+                    } else if (l3_pool) {
+                        l3_pool->Enqueue(PendingTask{k, buf, {}});
+                    }
                 }
             };
-        }
         l1 = std::make_unique<internal::MemoryTier>(config.l1, std::move(evict_cb));
+
+        // Start P2P server if transport is configured.
+        if (p2p) {
+            Status s = p2p->StartServer([this](const BlockKey& k) -> std::optional<BufferHandle> {
+                return l1->Get(k);
+            });
+            if (!s.ok()) return s;
+        }
         return Status::Ok();
+    }
+
+    BufferHandle MaybeCompress(const BufferHandle& raw) {
+        if (config.l2_l3_compression == CompressionType::kNone || raw.empty()) {
+            return raw;
+        }
+        auto enc_or = KvCodec::Compress(raw.span(), config.l2_l3_compression, config.quant_group_size);
+        if (!enc_or.ok()) return raw;
+        const auto& enc = enc_or.value();
+        auto out_or = slab_pool->Allocate(enc.size());
+        if (!out_or.ok()) return raw;
+        BufferHandle out = std::move(out_or).value();
+        std::memcpy(out.data(), enc.data(), enc.size());
+        if (raw.size() > enc.size()) {
+            compressed_bytes_saved.fetch_add(raw.size() - enc.size(), std::memory_order_relaxed);
+        }
+        return out;
+    }
+
+    StatusOr<BufferHandle> MaybeDecompress(BufferHandle stored) {
+        if (config.l2_l3_compression == CompressionType::kNone || stored.empty()) {
+            return stored;
+        }
+        auto dec_or = KvCodec::Decompress(stored.span());
+        if (!dec_or.ok()) return dec_or.status();
+        const auto& dec = dec_or.value();
+        auto out_or = slab_pool->Allocate(dec.size());
+        if (!out_or.ok()) return out_or.status();
+        BufferHandle out = std::move(out_or).value();
+        std::memcpy(out.data(), dec.data(), dec.size());
+        return out;
     }
 
     void WriteL2(const BlockKey& key, const BufferHandle& buf) {
         if (!l2 || buf.empty()) return;
-        Status s = l2->Put(key, buf);
-        if (s.ok()) {
-            l2_writes.fetch_add(1, std::memory_order_relaxed);
-        }
+        BufferHandle to_store = MaybeCompress(buf);
+        Status s = l2->Put(key, to_store);
+        if (s.ok()) l2_writes.fetch_add(1, std::memory_order_relaxed);
     }
 
     void WriteL3(const BlockKey& key, const BufferHandle& buf, const PutOptions& opts) {
@@ -263,7 +316,8 @@ struct KVCacheEngine::Impl {
             write_dropped.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        Status s = l3->Put(key, buf, opts);
+        BufferHandle to_store = MaybeCompress(buf);
+        Status s = l3->Put(key, to_store, opts);
         if (s.ok()) {
             l3_cb->RecordSuccess();
             l3_writes.fetch_add(1, std::memory_order_relaxed);
@@ -273,23 +327,67 @@ struct KVCacheEngine::Impl {
     }
 
     GetResult LoadFromLowerTiers(const BlockKey& key, const RequestOptions& opts) {
-        // 1. Try L2 NVMe.
-        if (opts.allow_l2 && l2) {
-            auto r = l2->Get(key, *slab_pool);
+        // 1. Try same-host SHM L1 pool first.
+        if (shm_l1) {
+            auto r = shm_l1->Get(key, *slab_pool);
             if (r.ok()) {
                 BufferHandle buf = std::move(r).value();
-                if (config.pipeline.promote_on_l2_hit) {
-                    l1->Put(key, buf, opts.priority);
-                }
-                l2_hits.fetch_add(1, std::memory_order_relaxed);
-                return {Status::Ok(), Tier::kL2Nvme, std::move(buf)};
+                l1->Put(key, buf, opts.priority);
+                shm_hits.fetch_add(1, std::memory_order_relaxed);
+                return {Status::Ok(), Tier::kShmL1, std::move(buf)};
             }
-            if (r.status().code() == StatusCode::kCorrupted) {
+        }
+
+        // 2. Try cross-node Peer L1 via ClusterDirectory + P2P/RDMA transport.
+        if (opts.allow_peer_p2p && cluster_dir && p2p) {
+            auto locs_or = cluster_dir->Lookup(key);
+            if (locs_or.ok()) {
+                for (const auto& loc : locs_or.value()) {
+                    if (loc.node_id == config.node_id) continue;
+                    const std::size_t alloc_sz =
+                        loc.byte_length > 0 ? loc.byte_length : (1024ULL * 1024ULL);
+                    auto buf_or = slab_pool->Allocate(alloc_sz);
+                    if (!buf_or.ok()) break;
+                    BufferHandle buf = std::move(buf_or).value();
+                    std::size_t actual_len = 0;
+                    Status s = p2p->FetchRemote(loc, key, buf, &actual_len);
+                    if (s.ok()) {
+                        BufferHandle exact = buf.Slice(0, actual_len);
+                        if (config.pipeline.promote_on_peer_hit_to_l1) {
+                            l1->Put(key, exact, opts.priority);
+                        }
+                        peer_p2p_hits.fetch_add(1, std::memory_order_relaxed);
+                        return {Status::Ok(), Tier::kPeerL1, std::move(exact)};
+                    }
+                }
+            }
+        }
+
+        // 3. Try L2 NVMe.
+        if (opts.allow_l2 && l2) {
+            auto t0 = std::chrono::steady_clock::now();
+            auto r = l2->Get(key, *slab_pool);
+            if (r.ok()) {
+                auto dec_or = MaybeDecompress(std::move(r).value());
+                if (dec_or.ok()) {
+                    BufferHandle buf = std::move(dec_or).value();
+                    if (config.pipeline.promote_on_l2_hit) {
+                        l1->Put(key, buf, opts.priority);
+                    }
+                    l2_hits.fetch_add(1, std::memory_order_relaxed);
+                    l2_latency.RecordUs(std::chrono::duration<double, std::micro>(
+                                            std::chrono::steady_clock::now() - t0)
+                                            .count());
+                    return {Status::Ok(), Tier::kL2Nvme, std::move(buf)};
+                }
+                crc_mismatches.fetch_add(1, std::memory_order_relaxed);
+                (void)l2->Remove(key);
+            } else if (r.status().code() == StatusCode::kCorrupted) {
                 crc_mismatches.fetch_add(1, std::memory_order_relaxed);
             }
         }
 
-        // 2. Try L3 Backend.
+        // 4. Try L3 Backend.
         if (opts.allow_l3 && l3) {
             if (neg_cache->Contains(key)) {
                 negative_cache_hits.fetch_add(1, std::memory_order_relaxed);
@@ -301,7 +399,7 @@ struct KVCacheEngine::Impl {
                 return {Status::Unavailable("L3 circuit breaker open"), Tier::kNone, {}};
             }
 
-            // Allocate initial read buffer; retry once if block exceeds initial size.
+            auto t0 = std::chrono::steady_clock::now();
             std::size_t alloc_sz = std::min<std::size_t>(
                 std::max<std::size_t>(config.l1.slab_alignment, 1024ULL * 1024ULL),
                 config.l1.max_bytes);
@@ -325,7 +423,15 @@ struct KVCacheEngine::Impl {
 
             if (s.ok()) {
                 l3_cb->RecordSuccess();
-                BufferHandle exact = buf.Slice(0, actual_len);
+                BufferHandle stored_exact = buf.Slice(0, actual_len);
+                auto dec_or = MaybeDecompress(stored_exact);
+                if (!dec_or.ok()) {
+                    crc_mismatches.fetch_add(1, std::memory_order_relaxed);
+                    (void)l3->Delete(key, io_ctx);
+                    misses.fetch_add(1, std::memory_order_relaxed);
+                    return {Status::NotFound("corrupted compressed payload"), Tier::kNone, {}};
+                }
+                BufferHandle exact = std::move(dec_or).value();
                 if (config.pipeline.promote_on_l3_hit_to_l1) {
                     l1->Put(key, exact, opts.priority);
                 }
@@ -333,6 +439,9 @@ struct KVCacheEngine::Impl {
                     l2_pool->Enqueue(PendingTask{key, exact, {}});
                 }
                 l3_hits.fetch_add(1, std::memory_order_relaxed);
+                l3_latency.RecordUs(std::chrono::duration<double, std::micro>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count());
                 return {Status::Ok(), Tier::kL3Backend, std::move(exact)};
             }
 
@@ -352,9 +461,12 @@ struct KVCacheEngine::Impl {
     }
 
     GetResult GetWithSingleflight(const BlockKey& key, const RequestOptions& opts) {
-        // Fast path: L1 DRAM hit (no singleflight needed).
+        auto t0 = std::chrono::steady_clock::now();
         if (auto hit = l1->Get(key); hit.has_value()) {
             l1_hits.fetch_add(1, std::memory_order_relaxed);
+            l1_latency.RecordUs(std::chrono::duration<double, std::micro>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count());
             return {Status::Ok(), Tier::kL1Memory, std::move(*hit)};
         }
 
@@ -375,9 +487,7 @@ struct KVCacheEngine::Impl {
             }
         }
 
-        if (!is_leader) {
-            return wait_future.get();
-        }
+        if (!is_leader) return wait_future.get();
 
         GetResult res = LoadFromLowerTiers(key, opts);
         {
@@ -397,10 +507,14 @@ KVCacheEngine::~KVCacheEngine() {
 
 StatusOr<std::unique_ptr<KVCacheEngine>> KVCacheEngine::Create(
     const EngineConfig& config,
-    std::shared_ptr<IStorageBackend> l3_backend) {
+    std::shared_ptr<IStorageBackend> l3_backend,
+    std::shared_ptr<IClusterDirectory> cluster_dir,
+    std::shared_ptr<IP2PTransport> p2p_transport) {
     auto impl = std::make_unique<Impl>();
     impl->config = config;
     impl->l3 = std::move(l3_backend);
+    impl->cluster_dir = std::move(cluster_dir);
+    impl->p2p = std::move(p2p_transport);
     Status s = impl->Init();
     if (!s.ok()) return s;
     return std::unique_ptr<KVCacheEngine>(new KVCacheEngine(std::move(impl)));
@@ -416,12 +530,33 @@ StatusOr<MatchResult> KVCacheEngine::MatchPrefix(
     result.block_tiers.reserve(prefix_keys.size());
 
     std::size_t idx = 0;
-    // Step 1: Check contiguous hits in L1 & L2 locally first.
     while (idx < prefix_keys.size()) {
         if (impl_->l1->Exists(prefix_keys[idx])) {
             result.block_tiers.push_back(Tier::kL1Memory);
             ++idx;
             continue;
+        }
+        if (impl_->shm_l1 && impl_->shm_l1->Exists(prefix_keys[idx])) {
+            result.block_tiers.push_back(Tier::kShmL1);
+            ++idx;
+            continue;
+        }
+        if (opts.allow_peer_p2p && impl_->cluster_dir && impl_->p2p) {
+            auto locs_or = impl_->cluster_dir->Lookup(prefix_keys[idx]);
+            bool found_peer = false;
+            if (locs_or.ok()) {
+                for (const auto& loc : locs_or.value()) {
+                    if (loc.node_id != impl_->config.node_id) {
+                        found_peer = true;
+                        break;
+                    }
+                }
+            }
+            if (found_peer) {
+                result.block_tiers.push_back(Tier::kPeerL1);
+                ++idx;
+                continue;
+            }
         }
         if (opts.allow_l2 && impl_->l2 && impl_->l2->Exists(prefix_keys[idx])) {
             result.block_tiers.push_back(Tier::kL2Nvme);
@@ -431,10 +566,8 @@ StatusOr<MatchResult> KVCacheEngine::MatchPrefix(
         break;
     }
 
-    // Step 2: For remaining suffix, probe L3 in a single BatchExists call.
     if (idx < prefix_keys.size() && opts.allow_l3 && impl_->l3 &&
         impl_->l3_cb->AllowRequest()) {
-        // Filter up to first negative-cache hit (prefix short-circuit).
         std::size_t probe_end = idx;
         while (probe_end < prefix_keys.size()) {
             if (impl_->neg_cache->Contains(prefix_keys[probe_end])) {
@@ -461,7 +594,7 @@ StatusOr<MatchResult> KVCacheEngine::MatchPrefix(
                         result.block_tiers.push_back(Tier::kL3Backend);
                     } else {
                         impl_->neg_cache->Insert(k);
-                        break;  // Prefix short-circuit on first miss!
+                        break;
                     }
                 }
             } else {
@@ -495,18 +628,30 @@ Status KVCacheEngine::Put(const BlockKey& key, BufferHandle buffer, const PutOpt
     impl_->neg_cache->Erase(key);
     impl_->l1->Put(key, buffer, opts.priority);
 
+    // Populate same-host SHM pool if configured.
+    if (impl_->shm_l1) {
+        (void)impl_->shm_l1->Put(key, buffer);
+    }
+
+    // Publish L1 presence to cluster directory for peer P2P / RDMA direct reads.
+    if (impl_->cluster_dir && impl_->p2p) {
+        RemoteBlockLocation loc;
+        loc.node_id = impl_->config.node_id;
+        loc.endpoint = impl_->p2p->ListenEndpoint();
+        loc.tier = Tier::kL1Memory;
+        loc.remote_addr = reinterpret_cast<std::uint64_t>(buffer.data());
+        loc.rkey = buffer.backing() ? buffer.backing()->rdma_rkey : 0;
+        loc.byte_length = buffer.size();
+        (void)impl_->cluster_dir->RegisterBlock(key, loc);
+    }
+
     if (impl_->config.write_policy == WritePolicy::kAsyncWriteBehind) {
-        if (impl_->l2_pool) {
-            impl_->l2_pool->Enqueue(PendingTask{key, buffer, opts});
-        }
-        if (impl_->l3_pool) {
-            impl_->l3_pool->Enqueue(PendingTask{key, buffer, opts});
-        }
+        if (impl_->l2_pool) impl_->l2_pool->Enqueue(PendingTask{key, buffer, opts});
+        if (impl_->l3_pool) impl_->l3_pool->Enqueue(PendingTask{key, buffer, opts});
     } else if (impl_->config.write_policy == WritePolicy::kSyncWriteThrough) {
         impl_->WriteL2(key, buffer);
         impl_->WriteL3(key, buffer, opts);
     }
-    // Under kEvictionSpill, L1 eviction callback triggers spillover automatically.
     return Status::Ok();
 }
 
@@ -531,6 +676,9 @@ std::future<Status> KVCacheEngine::PrefetchAsync(
 
 void KVCacheEngine::EvictL1(const BlockKey& key) {
     impl_->l1->Remove(key);
+    if (impl_->cluster_dir) {
+        (void)impl_->cluster_dir->UnregisterBlock(key, impl_->config.node_id);
+    }
 }
 
 void KVCacheEngine::ClearL1() {
@@ -539,18 +687,16 @@ void KVCacheEngine::ClearL1() {
 
 Status KVCacheEngine::Flush(std::uint32_t timeout_ms) {
     bool ok = true;
-    if (impl_->l2_pool) {
-        ok = impl_->l2_pool->Flush(timeout_ms) && ok;
-    }
-    if (impl_->l3_pool) {
-        ok = impl_->l3_pool->Flush(timeout_ms) && ok;
-    }
+    if (impl_->l2_pool) ok = impl_->l2_pool->Flush(timeout_ms) && ok;
+    if (impl_->l3_pool) ok = impl_->l3_pool->Flush(timeout_ms) && ok;
     return ok ? Status::Ok() : Status::Timeout("flush timed out waiting for background queues");
 }
 
 EngineStats KVCacheEngine::Stats() const {
     EngineStats s;
     s.l1_hits = impl_->l1_hits.load(std::memory_order_relaxed);
+    s.shm_hits = impl_->shm_hits.load(std::memory_order_relaxed);
+    s.peer_p2p_hits = impl_->peer_p2p_hits.load(std::memory_order_relaxed);
     s.l2_hits = impl_->l2_hits.load(std::memory_order_relaxed);
     s.l3_hits = impl_->l3_hits.load(std::memory_order_relaxed);
     s.misses = impl_->misses.load(std::memory_order_relaxed);
@@ -561,6 +707,7 @@ EngineStats KVCacheEngine::Stats() const {
         s.l2_used_bytes = impl_->l2->UsedBytes();
         s.l2_entries = impl_->l2->EntryCount();
         s.l2_reclaims = impl_->l2->ReclaimCount();
+        s.l2_reinsertions = impl_->l2->ReinsertionCount();
     }
     s.l2_writes = impl_->l2_writes.load(std::memory_order_relaxed);
     s.l3_writes = impl_->l3_writes.load(std::memory_order_relaxed);
@@ -568,8 +715,18 @@ EngineStats KVCacheEngine::Stats() const {
     s.crc_mismatches = impl_->crc_mismatches.load(std::memory_order_relaxed);
     s.singleflight_dedup = impl_->singleflight_dedup.load(std::memory_order_relaxed);
     s.negative_cache_hits = impl_->negative_cache_hits.load(std::memory_order_relaxed);
+    s.compressed_bytes_saved = impl_->compressed_bytes_saved.load(std::memory_order_relaxed);
     s.l3_circuit_open = impl_->l3_cb->IsOpen();
     return s;
+}
+
+std::string KVCacheEngine::ExportPrometheus() const {
+    return ExportPrometheusMetrics(
+        Stats(),
+        impl_->config.node_id,
+        impl_->l1_latency.Percentile(99.0),
+        impl_->l2_latency.Percentile(99.0),
+        impl_->l3_latency.Percentile(99.0));
 }
 
 Status KVCacheEngine::Shutdown() {
@@ -577,12 +734,9 @@ Status KVCacheEngine::Shutdown() {
     if (!impl_->shutdown_called.compare_exchange_strong(expected, true)) {
         return Status::Ok();
     }
-    if (impl_->l2_pool) {
-        impl_->l2_pool->Stop();
-    }
-    if (impl_->l3_pool) {
-        impl_->l3_pool->Stop();
-    }
+    if (impl_->p2p) impl_->p2p->StopServer();
+    if (impl_->l2_pool) impl_->l2_pool->Stop();
+    if (impl_->l3_pool) impl_->l3_pool->Stop();
     return Status::Ok();
 }
 

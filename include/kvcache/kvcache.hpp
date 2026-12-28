@@ -2,12 +2,15 @@
 
 #include "kvcache/backend.hpp"
 #include "kvcache/config.hpp"
+#include "kvcache/distributed.hpp"
+#include "kvcache/metrics.hpp"
 #include "kvcache/types.hpp"
 
 #include <cstddef>
 #include <future>
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace kvcache {
@@ -15,6 +18,7 @@ namespace kvcache {
 struct RequestOptions {
     std::uint32_t timeout_ms = 5000;
     std::uint8_t priority = 1;
+    bool allow_peer_p2p = true;
     bool allow_l2 = true;
     bool allow_l3 = true;
 };
@@ -40,7 +44,9 @@ class KVCacheEngine {
 public:
     static StatusOr<std::unique_ptr<KVCacheEngine>> Create(
         const EngineConfig& config,
-        std::shared_ptr<IStorageBackend> l3_backend = nullptr);
+        std::shared_ptr<IStorageBackend> l3_backend = nullptr,
+        std::shared_ptr<IClusterDirectory> cluster_dir = nullptr,
+        std::shared_ptr<IP2PTransport> p2p_transport = nullptr);
 
     ~KVCacheEngine();
 
@@ -50,7 +56,7 @@ public:
     // Allocates an aligned buffer from the L1 slab pool for zero-copy D2H writes.
     StatusOr<BufferHandle> AllocateBuffer(std::size_t bytes);
 
-    // Prefix-aware lookup across L1 -> L2 -> L3. Short-circuits on first miss.
+    // Prefix-aware lookup across L1 -> SHM -> Peer L1 -> L2 -> L3. Short-circuits on first miss.
     StatusOr<MatchResult> MatchPrefix(
         std::span<const BlockKey> prefix_keys, const RequestOptions& opts = {});
 
@@ -59,15 +65,15 @@ public:
     std::vector<GetResult> BatchGet(
         std::span<const BlockKey> keys, const RequestOptions& opts = {});
 
-    // Non-blocking (under AsyncWriteBehind) insertion into L1 + background L2/L3 spill.
+    // Non-blocking (under AsyncWriteBehind) insertion into L1 + SHM/P2P register + background L2/L3 spill.
     Status Put(const BlockKey& key, BufferHandle buffer, const PutOptions& opts = {});
     Status BatchPut(std::span<const PutItem> items);
 
-    // Asynchronous prefetch from L2/L3 into L1 pinned memory.
+    // Asynchronous prefetch from Peer/L2/L3 into L1 pinned memory.
     std::future<Status> PrefetchAsync(
         std::vector<BlockKey> keys, const RequestOptions& opts = {});
 
-    // Removes a block from L1 (useful for testing L2/L3 fallback or explicit invalidation).
+    // Removes a block from L1 (useful for testing L2/L3/P2P fallback or explicit invalidation).
     void EvictL1(const BlockKey& key);
     void ClearL1();
 
@@ -75,6 +81,7 @@ public:
     Status Flush(std::uint32_t timeout_ms = 5000);
 
     EngineStats Stats() const;
+    std::string ExportPrometheus() const;
     Status Shutdown();
 
 private:

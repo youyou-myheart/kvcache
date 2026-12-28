@@ -8,21 +8,28 @@ extern "C" {
 #endif
 
 typedef struct kvcache_engine_t kvcache_engine_t;
+typedef struct kvcache_buffer_t kvcache_buffer_t;
 
 typedef struct kvcache_c_config_t {
     size_t l1_max_bytes;
     size_t l1_num_shards;
+    const char* l1_shm_name;       // Optional: non-empty enables multi-process SHM L1
     const char* l2_dir_path;       // NULL or "" disables L2 NVMe
     int l2_engine_type;            // 0 = none, 1 = log_segment, 2 = dir_file
     size_t l2_max_bytes;
     size_t l2_segment_bytes;
     int write_policy;              // 0 = async_write_behind, 1 = eviction_spill, 2 = sync
+    int compression_type;          // 0 = none, 1 = lz_fast, 2 = int8_quant
     const char* l3_fstore_sim_dir; // Optional: non-empty enables FStore Blob backend
-    const char* l3_s3_sim_dir;     // Optional: non-empty enables S3/fos backend
+    const char* l3_s3_sim_dir;     // Optional: non-empty enables S3/fos local sim backend
+    const char* l3_s3_endpoint;    // Optional: non-empty enables real HTTP/SigV4 S3/fos backend
+    const char* l3_s3_bucket;
 } kvcache_c_config_t;
 
 typedef struct kvcache_c_stats_t {
     uint64_t l1_hits;
+    uint64_t shm_hits;
+    uint64_t peer_p2p_hits;
     uint64_t l2_hits;
     uint64_t l3_hits;
     uint64_t misses;
@@ -30,6 +37,7 @@ typedef struct kvcache_c_stats_t {
     uint64_t l2_used_bytes;
     uint64_t write_dropped;
     uint64_t crc_mismatches;
+    uint64_t compressed_bytes_saved;
 } kvcache_c_stats_t;
 
 void kvcache_c_default_config(kvcache_c_config_t* out_cfg);
@@ -70,6 +78,26 @@ int kvcache_c_match_prefix(
     const uint8_t* keys_32,
     size_t num_keys,
     size_t* out_matched_blocks);
+
+// Zero-copy pinned buffer handle APIs (for pybind11 / torch.frombuffer / memoryview).
+int kvcache_c_alloc_buffer(kvcache_engine_t* engine, size_t bytes, kvcache_buffer_t** out_buf);
+void* kvcache_c_buffer_data(kvcache_buffer_t* buf);
+size_t kvcache_c_buffer_size(const kvcache_buffer_t* buf);
+void kvcache_c_release_buffer(kvcache_buffer_t* buf);
+
+int kvcache_c_put_buffer(
+    kvcache_engine_t* engine,
+    const uint8_t key_32[32],
+    kvcache_buffer_t* buf);
+
+int kvcache_c_get_buffer(
+    kvcache_engine_t* engine,
+    const uint8_t key_32[32],
+    kvcache_buffer_t** out_buf,
+    int* out_tier);
+
+// Exports Prometheus text exposition metrics into dst_buf. Returns actual length written.
+size_t kvcache_c_export_prometheus(kvcache_engine_t* engine, char* dst_buf, size_t dst_cap);
 
 int kvcache_c_flush(kvcache_engine_t* engine, uint32_t timeout_ms);
 void kvcache_c_get_stats(kvcache_engine_t* engine, kvcache_c_stats_t* out_stats);

@@ -8,14 +8,20 @@ LIB_SRCS := \
 	src/common/crc32c.cpp \
 	src/common/hash.cpp \
 	src/common/circuit_breaker.cpp \
+	src/common/metrics.cpp \
+	src/codec/kv_codec.cpp \
+	src/transfer/transfer_engine.cpp \
 	src/memory/slab_pool.cpp \
 	src/memory/memory_tier.cpp \
+	src/memory/shm_slab_pool.cpp \
 	src/nvme/dir_nvme_engine.cpp \
 	src/nvme/log_segment_nvme_engine.cpp \
 	src/backend/memory_backend.cpp \
 	src/backend/fstore_blob_backend.cpp \
 	src/backend/s3_backend.cpp \
 	src/backend/composite_backend.cpp \
+	src/distributed/cluster_directory.cpp \
+	src/distributed/p2p_transport.cpp \
 	src/core/kvcache_engine.cpp
 
 CAPI_SRCS := src/capi/kvcache_c.cpp
@@ -37,11 +43,12 @@ LIB_CAPI := $(BUILD_DIR)/libkvcache_c.$(SHARED_EXT)
 TEST_BIN := $(BUILD_DIR)/kvcache_test
 FAULT_BIN := $(BUILD_DIR)/kvcache_fault_test
 E2E_BIN := $(BUILD_DIR)/kvcache_e2e_test
+V2_BIN := $(BUILD_DIR)/kvcache_v2_test
 BENCH_BIN := $(BUILD_DIR)/kvcache_bench
 
 .PHONY: all test bench clean
 
-all: $(LIB_STATIC) $(LIB_CAPI) $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(BENCH_BIN)
+all: $(LIB_STATIC) $(LIB_CAPI) $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(BENCH_BIN)
 
 $(BUILD_DIR)/obj/%.o: src/%.cpp
 	@mkdir -p $(dir $@)
@@ -66,14 +73,19 @@ $(E2E_BIN): tests/kvcache_e2e_test.cpp $(LIB_STATIC)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_e2e_test.cpp $(LIB_STATIC) $(LDFLAGS)
 
+$(V2_BIN): tests/kvcache_v2_features_test.cpp $(LIB_STATIC) $(CAPI_OBJS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_v2_features_test.cpp $(CAPI_OBJS) $(LIB_STATIC) $(LDFLAGS)
+
 $(BENCH_BIN): benchmarks/kvcache_bench.cpp $(LIB_STATIC)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ benchmarks/kvcache_bench.cpp $(LIB_STATIC) $(LDFLAGS)
 
-test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN)
+test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN)
 	./$(TEST_BIN)
 	./$(FAULT_BIN)
 	./$(E2E_BIN)
+	./$(V2_BIN)
 
 bench: $(BENCH_BIN)
 	./$(BENCH_BIN)

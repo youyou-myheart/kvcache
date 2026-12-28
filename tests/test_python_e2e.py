@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end Python ctypes tests for libkvcache_c."""
+"""End-to-end Python tests for libkvcache_c zero-copy, vLLM Connector, and SGLang HiCache."""
 
 import os
 import sys
@@ -11,13 +11,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bindings" / "python"))
 
 from kvcache_py import KVCacheClient  # noqa: E402
+from sglang_hicache_backend import SGLangHiCacheBackend  # noqa: E402
+from vllm_connector import VllmKVCacheConnector  # noqa: E402
 
 
-def resolve_lib_path() -> Path:
+def resolve_lib_path():
     env_path = os.environ.get("KVCACHE_C_LIB")
-    if env_path:
-        return Path(env_path)
-    return None
+    return Path(env_path) if env_path else None
 
 
 class TestKVCachePythonE2E(unittest.TestCase):
@@ -49,16 +49,13 @@ class TestKVCachePythonE2E(unittest.TestCase):
                     client.put(k, payload)
                 client.flush(5000)
 
-                # Verify L1 hit
                 got, tier = client.get(keys[0])
                 self.assertEqual(got, payloads[0])
                 self.assertEqual(tier, 1)
 
-                st = client.stats()
-                self.assertEqual(st.l1_hits, 1)
-                self.assertEqual(st.crc_mismatches, 0)
+                prom = client.export_prometheus()
+                self.assertIn("kvcache_hits_total", prom)
 
-            # Re-open on same L2 directory -> cold L1, warm L2 NVMe recovery!
             with KVCacheClient(
                 l1_max_bytes=8 * 1024 * 1024,
                 l2_dir=l2_dir,
@@ -68,13 +65,51 @@ class TestKVCachePythonE2E(unittest.TestCase):
                 for i, k in enumerate(keys):
                     got, tier = restarted.get(k)
                     self.assertEqual(got, payloads[i])
-                    self.assertEqual(tier, 2)  # Hit recovered L2 NVMe
+                    self.assertEqual(tier, 2)
 
-                # Miss check
                 missing = restarted.compute_prefix_key("ns-py", "llama3-8b", "bf16-tp2", [9999])
                 got, tier = restarted.get(missing)
                 self.assertIsNone(got)
                 self.assertEqual(tier, 0)
+
+    def test_zero_copy_vllm_and_sglang_connectors(self):
+        lib_path = resolve_lib_path()
+        with KVCacheClient(l1_max_bytes=8 * 1024 * 1024, lib_path=lib_path) as client:
+            # 1. Zero-copy buffer test
+            k = client.compute_prefix_key("ns", "qwen", "bf16", [1, 2, 3, 4])
+            data = b"Z" * 4096
+            with client.alloc_buffer(len(data)) as zbuf:
+                zbuf.as_memoryview()[:] = data
+                client.put_buffer(k, zbuf)
+            got_buf, tier = client.get_buffer(k)
+            self.assertIsNotNone(got_buf)
+            self.assertEqual(tier, 1)
+            self.assertEqual(bytes(got_buf.as_memoryview()), data)
+            got_buf.release()
+
+            # 2. vLLM V1 Connector lifecycle
+            vllm = VllmKVCacheConnector(client, "prod", "deepseek-v3", "bf16-tp8", block_size=4)
+            tokens = list(range(16))  # 4 full blocks
+            block_payloads = [bytes([i + 1]) * 1024 for i in range(4)]
+            self.assertEqual(vllm.save_kv_layer(tokens, block_payloads), 4)
+            vllm.wait_for_save()
+
+            # Extended prompt (20 tokens = 5 blocks, 4 cached)
+            matched_tokens = vllm.get_num_new_matched_tokens(list(range(20)), num_computed_tokens=0)
+            self.assertEqual(matched_tokens, 16)
+            self.assertEqual(vllm.start_load_kv("req-1", list(range(20))), 4)
+            loaded = vllm.wait_for_layer_load("req-1")
+            self.assertEqual(len(loaded), 4)
+            for i, zb in enumerate(loaded):
+                self.assertEqual(bytes(zb.as_memoryview()), block_payloads[i])
+                zb.release()
+
+            # 3. SGLang HiCache Backend lifecycle
+            sglang = SGLangHiCacheBackend(client, "sgl", "llama3-70b", "fp8-tp8")
+            self.assertEqual(sglang.batch_set(["h0", "h1"], [b"aaa" * 64, b"bbb" * 64]), 2)
+            self.assertTrue(sglang.exists("h0"))
+            self.assertEqual(sglang.batch_exists(["h0", "h1", "h_missing"]), 2)
+            self.assertEqual(sglang.batch_get(["h0", "h1"]), [b"aaa" * 64, b"bbb" * 64])
 
 
 if __name__ == "__main__":

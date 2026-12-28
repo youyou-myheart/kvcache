@@ -1,12 +1,17 @@
 #include "kvcache/kvcache_c.h"
 #include "kvcache/kvcache.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <vector>
 
 struct kvcache_engine_t {
     std::unique_ptr<kvcache::KVCacheEngine> engine;
+};
+
+struct kvcache_buffer_t {
+    kvcache::BufferHandle handle;
 };
 
 namespace {
@@ -30,6 +35,7 @@ void kvcache_c_default_config(kvcache_c_config_t* out_cfg) {
     out_cfg->l2_max_bytes = 1ULL * 1024ULL * 1024ULL * 1024ULL;
     out_cfg->l2_segment_bytes = 64ULL * 1024ULL * 1024ULL;
     out_cfg->write_policy = 0;
+    out_cfg->compression_type = 0;
 }
 
 int kvcache_c_create(const kvcache_c_config_t* cfg, kvcache_engine_t** out_engine) {
@@ -38,6 +44,9 @@ int kvcache_c_create(const kvcache_c_config_t* cfg, kvcache_engine_t** out_engin
     kvcache::EngineConfig ec;
     if (cfg->l1_max_bytes > 0) ec.l1.max_bytes = cfg->l1_max_bytes;
     if (cfg->l1_num_shards > 0) ec.l1.num_shards = cfg->l1_num_shards;
+    if (cfg->l1_shm_name && cfg->l1_shm_name[0] != '\0') {
+        ec.l1.shm_name = cfg->l1_shm_name;
+    }
 
     if (cfg->l2_dir_path && cfg->l2_dir_path[0] != '\0' && cfg->l2_engine_type > 0) {
         ec.l2.dir_path = cfg->l2_dir_path;
@@ -52,6 +61,10 @@ int kvcache_c_create(const kvcache_c_config_t* cfg, kvcache_engine_t** out_engin
     else if (cfg->write_policy == 2) ec.write_policy = kvcache::WritePolicy::kSyncWriteThrough;
     else ec.write_policy = kvcache::WritePolicy::kAsyncWriteBehind;
 
+    if (cfg->compression_type == 1) ec.l2_l3_compression = kvcache::CompressionType::kLzFast;
+    else if (cfg->compression_type == 2) ec.l2_l3_compression = kvcache::CompressionType::kInt8Quant;
+    else ec.l2_l3_compression = kvcache::CompressionType::kNone;
+
     std::vector<std::shared_ptr<kvcache::IStorageBackend>> l3_tiers;
     if (cfg->l3_fstore_sim_dir && cfg->l3_fstore_sim_dir[0] != '\0') {
         kvcache::FStoreBlobConfig fc;
@@ -60,9 +73,18 @@ int kvcache_c_create(const kvcache_c_config_t* cfg, kvcache_engine_t** out_engin
         if (!b.ok()) return static_cast<int>(b.status().code());
         l3_tiers.push_back(std::move(b).value());
     }
-    if (cfg->l3_s3_sim_dir && cfg->l3_s3_sim_dir[0] != '\0') {
+    if ((cfg->l3_s3_endpoint && cfg->l3_s3_endpoint[0] != '\0') ||
+        (cfg->l3_s3_sim_dir && cfg->l3_s3_sim_dir[0] != '\0')) {
         kvcache::ObjectStoreConfig sc;
-        sc.local_sim_dir = cfg->l3_s3_sim_dir;
+        if (cfg->l3_s3_endpoint && cfg->l3_s3_endpoint[0] != '\0') {
+            sc.endpoint = cfg->l3_s3_endpoint;
+        }
+        if (cfg->l3_s3_sim_dir && cfg->l3_s3_sim_dir[0] != '\0') {
+            sc.local_sim_dir = cfg->l3_s3_sim_dir;
+        }
+        if (cfg->l3_s3_bucket && cfg->l3_s3_bucket[0] != '\0') {
+            sc.bucket = cfg->l3_s3_bucket;
+        }
         auto b = kvcache::CreateObjectStoreBackend(sc);
         if (!b.ok()) return static_cast<int>(b.status().code());
         l3_tiers.push_back(std::move(b).value());
@@ -104,12 +126,8 @@ void kvcache_c_compute_prefix_key(
     p.model_id = model_id ? model_id : "";
     p.kv_layout_sig = kv_layout_sig ? kv_layout_sig : "";
     p.layer_group_id = layer_group_id;
-    if (parent_key_32) {
-        p.parent_key = KeyFromRaw(parent_key_32);
-    }
-    if (token_ids && num_tokens > 0) {
-        p.token_ids = {token_ids, num_tokens};
-    }
+    if (parent_key_32) p.parent_key = KeyFromRaw(parent_key_32);
+    if (token_ids && num_tokens > 0) p.token_ids = {token_ids, num_tokens};
     const auto key = kvcache::ComputePrefixBlockKey(p);
     std::memcpy(out_key_32, key.bytes.data(), 32);
 }
@@ -173,6 +191,70 @@ int kvcache_c_match_prefix(
     return 0;
 }
 
+int kvcache_c_alloc_buffer(kvcache_engine_t* engine, size_t bytes, kvcache_buffer_t** out_buf) {
+    if (!engine || !out_buf || bytes == 0) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    auto b = engine->engine->AllocateBuffer(bytes);
+    if (!b.ok()) return static_cast<int>(b.status().code());
+    auto* wrap = new kvcache_buffer_t();
+    wrap->handle = std::move(b).value();
+    *out_buf = wrap;
+    return 0;
+}
+
+void* kvcache_c_buffer_data(kvcache_buffer_t* buf) {
+    return buf ? static_cast<void*>(buf->handle.data()) : nullptr;
+}
+
+size_t kvcache_c_buffer_size(const kvcache_buffer_t* buf) {
+    return buf ? buf->handle.size() : 0;
+}
+
+void kvcache_c_release_buffer(kvcache_buffer_t* buf) {
+    delete buf;
+}
+
+int kvcache_c_put_buffer(
+    kvcache_engine_t* engine,
+    const uint8_t key_32[32],
+    kvcache_buffer_t* buf) {
+    if (!engine || !key_32 || !buf) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    return static_cast<int>(engine->engine->Put(KeyFromRaw(key_32), buf->handle).code());
+}
+
+int kvcache_c_get_buffer(
+    kvcache_engine_t* engine,
+    const uint8_t key_32[32],
+    kvcache_buffer_t** out_buf,
+    int* out_tier) {
+    if (!engine || !key_32 || !out_buf) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    auto res = engine->engine->Get(KeyFromRaw(key_32));
+    if (!res.status.ok()) {
+        if (out_tier) *out_tier = 0;
+        *out_buf = nullptr;
+        return static_cast<int>(res.status.code());
+    }
+    if (out_tier) *out_tier = static_cast<int>(res.source_tier);
+    auto* wrap = new kvcache_buffer_t();
+    wrap->handle = std::move(res.buffer);
+    *out_buf = wrap;
+    return 0;
+}
+
+size_t kvcache_c_export_prometheus(kvcache_engine_t* engine, char* dst_buf, size_t dst_cap) {
+    if (!engine || !dst_buf || dst_cap == 0) return 0;
+    const std::string text = engine->engine->ExportPrometheus();
+    const std::size_t n = std::min(text.size(), dst_cap - 1);
+    std::memcpy(dst_buf, text.data(), n);
+    dst_buf[n] = '\0';
+    return n;
+}
+
 int kvcache_c_flush(kvcache_engine_t* engine, uint32_t timeout_ms) {
     if (!engine) return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
     return static_cast<int>(engine->engine->Flush(timeout_ms).code());
@@ -182,6 +264,8 @@ void kvcache_c_get_stats(kvcache_engine_t* engine, kvcache_c_stats_t* out_stats)
     if (!engine || !out_stats) return;
     const auto s = engine->engine->Stats();
     out_stats->l1_hits = s.l1_hits;
+    out_stats->shm_hits = s.shm_hits;
+    out_stats->peer_p2p_hits = s.peer_p2p_hits;
     out_stats->l2_hits = s.l2_hits;
     out_stats->l3_hits = s.l3_hits;
     out_stats->misses = s.misses;
@@ -189,6 +273,7 @@ void kvcache_c_get_stats(kvcache_engine_t* engine, kvcache_c_stats_t* out_stats)
     out_stats->l2_used_bytes = s.l2_used_bytes;
     out_stats->write_dropped = s.write_dropped;
     out_stats->crc_mismatches = s.crc_mismatches;
+    out_stats->compressed_bytes_saved = s.compressed_bytes_saved;
 }
 
 }  // extern "C"
