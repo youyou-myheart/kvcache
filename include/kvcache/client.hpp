@@ -41,10 +41,13 @@ struct ClientOptions {
     std::string s3_secret_key;
 
     // Optional distributed coordinator endpoint(s): "http://m1:9200[,http://m2:9200]".
-    // Automatically starts local TCP P2P server, heartbeats, and hotspot diffusion!
+    // Automatically starts local P2P server, heartbeats, and hotspot diffusion!
     std::string master;
     std::string p2p_bind_host = "127.0.0.1";
     std::uint16_t p2p_bind_port = 0;
+    // P2P data-plane transport: "auto" (hardware RDMA if available, else TCP), "rdma", or "tcp".
+    std::string transport = "auto";
+    std::string rdma_device;
 
     // Optional embedded Prometheus /metrics & /v1/resources HTTP listen address
     // (e.g. "0.0.0.0:9201" or "127.0.0.1:0"). Empty = disabled.
@@ -68,6 +71,8 @@ struct ResolvedResources {
     std::vector<std::string> l2_disk_paths;
     std::string l3_backend_name;
     std::string p2p_listen_endpoint;
+    std::string p2p_transport_mode;
+    bool rdma_enabled = false;
     std::string master_endpoint;
     std::string metrics_listen_endpoint;
 };
@@ -116,6 +121,26 @@ public:
                                      const std::string& pack_file_path);
     StatusOr<std::size_t> WarmupFromPack(const std::string& pack_file_path,
                                          bool pin_in_l1 = false);
+
+    // Prefill-Decode (P/D) Disaggregation Direct Push & Zero-Copy Target Streaming.
+    Status PushToPeer(const std::string& peer_endpoint,
+                      std::string_view key,
+                      const void* data,
+                      std::size_t len);
+    Status PushStrToPeer(const std::string& peer_endpoint,
+                         std::string_view key,
+                         std::string_view value);
+    Status BatchPushStrToPeer(
+        const std::string& peer_endpoint,
+        std::span<const std::pair<std::string_view, std::string_view>> kvs);
+
+    StatusOr<TransferTargetDescriptor> PrepareReceiveTarget(std::size_t capacity_bytes);
+    Status ReleaseReceiveTarget(std::uint64_t target_id);
+    Status WriteToPeerTarget(const TransferTargetDescriptor& target,
+                             std::size_t remote_offset,
+                             const void* data,
+                             std::size_t len,
+                             std::string_view commit_key = {});
 
     Status Flush(std::uint32_t timeout_ms = 5000);
     EngineStats Stats() const;

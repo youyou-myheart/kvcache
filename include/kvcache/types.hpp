@@ -216,6 +216,10 @@ struct EngineStats {
     std::uint64_t l3_writes = 0;
     std::uint64_t l3_batch_flushes = 0;
     std::uint64_t l3_coalesced_gets = 0;
+    std::uint64_t dir_batch_registrations = 0;
+    std::uint64_t p2p_pushes = 0;
+    std::uint64_t p2p_direct_target_writes = 0;
+    std::uint64_t rdma_registered_slabs = 0;
     std::uint64_t write_dropped = 0;
     std::uint64_t crc_mismatches = 0;
     std::uint64_t singleflight_dedup = 0;

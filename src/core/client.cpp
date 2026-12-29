@@ -217,6 +217,8 @@ struct Client::AdminServer {
                        << "\"l2_disk_bytes\":" << r.l2_disk_bytes << ","
                        << "\"l3_backend\":\"" << r.l3_backend_name << "\","
                        << "\"p2p_endpoint\":\"" << r.p2p_listen_endpoint << "\","
+                       << "\"p2p_transport\":\"" << r.p2p_transport_mode << "\","
+                       << "\"rdma_enabled\":" << (r.rdma_enabled ? "true" : "false") << ","
                        << "\"l1_hits\":" << st.l1_hits << ","
                        << "\"l2_hits\":" << st.l2_hits << ","
                        << "\"l3_hits\":" << st.l3_hits << ","
@@ -273,7 +275,9 @@ StatusOr<ClientOptions> ParseClientOptionsDsl(std::string_view dsl) {
         else if (k == "p2p_bind_host" || k == "p2p_host") opts.p2p_bind_host = v;
         else if (k == "p2p_bind_port" || k == "p2p_port") {
             opts.p2p_bind_port = static_cast<std::uint16_t>(std::stoi(v));
-        } else if (k == "metrics_listen" || k == "metrics") opts.metrics_listen = v;
+        } else if (k == "transport" || k == "p2p_transport") opts.transport = v;
+        else if (k == "rdma_device") opts.rdma_device = v;
+        else if (k == "metrics_listen" || k == "metrics") opts.metrics_listen = v;
         else if (k == "compression") opts.compression = v;
         else if (k == "write_policy") opts.write_policy = v;
         else if (k == "node_id") opts.node_id = v;
@@ -346,16 +350,40 @@ StatusOr<std::unique_ptr<Client>> Client::Open(const ClientOptions& opts) {
 
     std::shared_ptr<IClusterDirectory> dir = nullptr;
     std::shared_ptr<IP2PTransport> p2p = nullptr;
+    std::string transport_mode = "disabled";
+    std::string tr = Trim(opts.transport);
+    for (char& c : tr) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
     if (!Trim(opts.master).empty()) {
         auto dir_or = CreateHttpClusterDirectory(opts.master);
         if (!dir_or.ok()) return dir_or.status();
         dir = std::move(dir_or).value();
+    }
 
-        auto p2p_or = CreateTcpP2PTransport(
-            opts.p2p_bind_host.empty() ? "127.0.0.1" : opts.p2p_bind_host,
-            opts.p2p_bind_port);
-        if (!p2p_or.ok()) return p2p_or.status();
-        p2p = std::move(p2p_or).value();
+    const bool want_p2p = (dir != nullptr) || (opts.p2p_bind_port > 0) ||
+                          (tr == "rdma") || (tr == "tcp");
+    if (want_p2p) {
+        const std::string bind_host = opts.p2p_bind_host.empty() ? "127.0.0.1" : opts.p2p_bind_host;
+        std::string hw_dev;
+        const bool has_hw_rdma = ProbeHardwareRdmaAvailable(&hw_dev);
+        if (tr == "rdma" || ((tr.empty() || tr == "auto") && has_hw_rdma)) {
+            RdmaTransportOptions ropts;
+            ropts.bind_host = bind_host;
+            ropts.bind_port = opts.p2p_bind_port;
+            ropts.preferred_device = opts.rdma_device;
+            ropts.enable_soft_rdma_fallback = true;
+            auto rdma_or = CreateRdmaP2PTransport(ropts);
+            if (!rdma_or.ok()) return rdma_or.status();
+            p2p = std::move(rdma_or).value();
+            transport_mode = has_hw_rdma ? ("rdma-ibverbs:" + hw_dev) : "rdma-soft-verbs";
+        } else if (tr.empty() || tr == "auto" || tr == "tcp") {
+            auto p2p_or = CreateTcpP2PTransport(bind_host, opts.p2p_bind_port);
+            if (!p2p_or.ok()) return p2p_or.status();
+            p2p = std::move(p2p_or).value();
+            transport_mode = "tcp";
+        } else {
+            return Status::InvalidArgument("unknown P2P transport option: " + opts.transport);
+        }
     }
 
     ResolvedResources res;
@@ -366,6 +394,8 @@ StatusOr<std::unique_ptr<Client>> Client::Open(const ClientOptions& opts) {
     res.l2_disk_paths = ecfg.l2.dir_paths;
     res.l3_backend_name = l3 ? l3->Name() : "none";
     res.p2p_listen_endpoint = p2p ? p2p->ListenEndpoint() : "";
+    res.p2p_transport_mode = transport_mode;
+    res.rdma_enabled = p2p && p2p->SupportsRdma();
     res.master_endpoint = opts.master;
 
     auto eng_or = KVCacheEngine::Create(ecfg, std::move(l3), std::move(dir), std::move(p2p));
@@ -399,6 +429,8 @@ StatusOr<std::unique_ptr<Client>> Client::OpenFromEnv() {
     if (const char* v = std::getenv("KVCACHE_SHM"); v && v[0]) opts.shm = v;
     if (const char* v = std::getenv("KVCACHE_REMOTE"); v && v[0]) opts.remote = v;
     if (const char* v = std::getenv("KVCACHE_MASTER"); v && v[0]) opts.master = v;
+    if (const char* v = std::getenv("KVCACHE_TRANSPORT"); v && v[0]) opts.transport = v;
+    if (const char* v = std::getenv("KVCACHE_RDMA_DEVICE"); v && v[0]) opts.rdma_device = v;
     if (const char* v = std::getenv("KVCACHE_METRICS_LISTEN"); v && v[0]) opts.metrics_listen = v;
     if (const char* v = std::getenv("KVCACHE_COMPRESSION"); v && v[0]) opts.compression = v;
     if (const char* v = std::getenv("KVCACHE_WRITE_POLICY"); v && v[0]) opts.write_policy = v;
@@ -643,6 +675,63 @@ StatusOr<std::size_t> Client::WarmupFromPack(const std::string& pack_file_path,
         }
     }
     return batch.size();
+}
+
+Status Client::PushToPeer(const std::string& peer_endpoint,
+                          std::string_view key,
+                          const void* data,
+                          std::size_t len) {
+    if (!data || len == 0) return Status::InvalidArgument("PushToPeer data is empty");
+    auto buf_or = engine_->AllocateBuffer(len);
+    if (!buf_or.ok()) return buf_or.status();
+    BufferHandle buf = std::move(buf_or).value();
+    std::memcpy(buf.data(), data, len);
+    return engine_->PushToPeer(peer_endpoint, HashStringToBlockKey(key), buf);
+}
+
+Status Client::PushStrToPeer(const std::string& peer_endpoint,
+                             std::string_view key,
+                             std::string_view value) {
+    return PushToPeer(peer_endpoint, key, value.data(), value.size());
+}
+
+Status Client::BatchPushStrToPeer(
+    const std::string& peer_endpoint,
+    std::span<const std::pair<std::string_view, std::string_view>> kvs) {
+    std::vector<PushBlockItem> items;
+    items.reserve(kvs.size());
+    for (const auto& [k, v] : kvs) {
+        if (v.empty()) return Status::InvalidArgument("BatchPushStrToPeer value is empty");
+        auto buf_or = engine_->AllocateBuffer(v.size());
+        if (!buf_or.ok()) return buf_or.status();
+        BufferHandle buf = std::move(buf_or).value();
+        std::memcpy(buf.data(), v.data(), v.size());
+        items.push_back({HashStringToBlockKey(k), std::move(buf)});
+    }
+    return engine_->BatchPushToPeer(peer_endpoint, items);
+}
+
+StatusOr<TransferTargetDescriptor> Client::PrepareReceiveTarget(std::size_t capacity_bytes) {
+    return engine_->PrepareReceiveTarget(capacity_bytes);
+}
+
+Status Client::ReleaseReceiveTarget(std::uint64_t target_id) {
+    return engine_->ReleaseReceiveTarget(target_id);
+}
+
+Status Client::WriteToPeerTarget(const TransferTargetDescriptor& target,
+                                 std::size_t remote_offset,
+                                 const void* data,
+                                 std::size_t len,
+                                 std::string_view commit_key) {
+    if (!data || len == 0) return Status::InvalidArgument("WriteToPeerTarget data is empty");
+    auto buf_or = engine_->AllocateBuffer(len);
+    if (!buf_or.ok()) return buf_or.status();
+    BufferHandle buf = std::move(buf_or).value();
+    std::memcpy(buf.data(), data, len);
+    std::optional<BlockKey> ck = std::nullopt;
+    if (!commit_key.empty()) ck = HashStringToBlockKey(commit_key);
+    return engine_->WriteToPeerTarget(target, remote_offset, buf, ck);
 }
 
 Status Client::Flush(std::uint32_t timeout_ms) {

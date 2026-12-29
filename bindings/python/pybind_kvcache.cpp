@@ -61,5 +61,51 @@ PYBIND11_MODULE(_kvcache_ext, m) {
             std::memcpy(reinterpret_cast<void*>(dst_ptr), r.buffer.data(), r.buffer.size());
             return {true, static_cast<int>(r.source_tier)};
         })
+        .def("p2p_endpoint", &kvcache::KVCacheEngine::P2PEndpoint)
+        .def("save_paged_tensors", [](kvcache::KVCacheEngine& eng,
+                                      const std::vector<std::string>& key_hexes,
+                                      std::uintptr_t k_base_ptr,
+                                      std::uintptr_t v_base_ptr,
+                                      const std::vector<std::int32_t>& block_ids,
+                                      std::size_t page_stride_bytes,
+                                      std::size_t page_copy_bytes) {
+            std::vector<kvcache::BlockKey> keys;
+            keys.reserve(key_hexes.size());
+            for (const auto& h : key_hexes) {
+                auto k = kvcache::BlockKey::FromHex(h);
+                if (!k) throw std::invalid_argument("invalid 64-char hex BlockKey");
+                keys.push_back(*k);
+            }
+            kvcache::PagedTransferEngine xfer(/*use_cuda_stream=*/true);
+            auto st = xfer.SavePagedBlocks(
+                eng, keys,
+                reinterpret_cast<const void*>(k_base_ptr),
+                v_base_ptr ? reinterpret_cast<const void*>(v_base_ptr) : nullptr,
+                block_ids, page_stride_bytes, page_copy_bytes);
+            if (!st.ok()) throw std::runtime_error(st.message());
+        })
+        .def("load_paged_tensors", [](kvcache::KVCacheEngine& eng,
+                                      const std::vector<std::string>& key_hexes,
+                                      std::uintptr_t k_base_ptr,
+                                      std::uintptr_t v_base_ptr,
+                                      const std::vector<std::int32_t>& block_ids,
+                                      std::size_t page_stride_bytes,
+                                      std::size_t page_copy_bytes) -> std::size_t {
+            std::vector<kvcache::BlockKey> keys;
+            keys.reserve(key_hexes.size());
+            for (const auto& h : key_hexes) {
+                auto k = kvcache::BlockKey::FromHex(h);
+                if (!k) throw std::invalid_argument("invalid 64-char hex BlockKey");
+                keys.push_back(*k);
+            }
+            kvcache::PagedTransferEngine xfer(/*use_cuda_stream=*/true);
+            auto res = xfer.LoadPagedBlocks(
+                eng, keys,
+                reinterpret_cast<void*>(k_base_ptr),
+                v_base_ptr ? reinterpret_cast<void*>(v_base_ptr) : nullptr,
+                block_ids, page_stride_bytes, page_copy_bytes);
+            if (!res.ok()) throw std::runtime_error(res.status().message());
+            return res.value();
+        })
         .def("export_prometheus", &kvcache::KVCacheEngine::ExportPrometheus);
 }

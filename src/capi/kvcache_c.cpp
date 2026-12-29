@@ -1,15 +1,18 @@
 #include "kvcache/kvcache_c.h"
 #include "kvcache/client.hpp"
 #include "kvcache/kvcache.hpp"
+#include "kvcache/transfer.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <vector>
 
 struct kvcache_engine_t {
     std::unique_ptr<kvcache::KVCacheEngine> engine;
     std::unique_ptr<kvcache::Client> client_owner;
+    kvcache::PagedTransferEngine transfer_engine{/*use_cuda_stream=*/true};
 
     kvcache::KVCacheEngine* RawEngine() {
         return client_owner ? &client_owner->Engine() : engine.get();
@@ -334,6 +337,198 @@ void kvcache_c_get_stats(kvcache_engine_t* engine, kvcache_c_stats_t* out_stats)
     out_stats->write_dropped = s.write_dropped;
     out_stats->crc_mismatches = s.crc_mismatches;
     out_stats->compressed_bytes_saved = s.compressed_bytes_saved;
+}
+
+size_t kvcache_c_p2p_endpoint(kvcache_engine_t* engine, char* dst_buf, size_t dst_cap) {
+    if (!engine || !dst_buf || dst_cap == 0) return 0;
+    const std::string ep = engine->RawEngine()->P2PEndpoint();
+    const std::size_t n = std::min(ep.size(), dst_cap - 1);
+    std::memcpy(dst_buf, ep.data(), n);
+    dst_buf[n] = '\0';
+    return n;
+}
+
+int kvcache_c_push_to_peer(
+    kvcache_engine_t* engine,
+    const char* peer_endpoint,
+    const uint8_t key_32[32],
+    const void* data,
+    size_t len) {
+    if (!engine || !peer_endpoint || !key_32 || !data || len == 0) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    auto* raw = engine->RawEngine();
+    auto buf_or = raw->AllocateBuffer(len);
+    if (!buf_or.ok()) return static_cast<int>(buf_or.status().code());
+    auto buf = std::move(buf_or).value();
+    std::memcpy(buf.data(), data, len);
+    return static_cast<int>(
+        raw->PushToPeer(peer_endpoint, KeyFromRaw(key_32), buf).code());
+}
+
+int kvcache_c_push_str_to_peer(
+    kvcache_engine_t* engine,
+    const char* peer_endpoint,
+    const char* key_str,
+    const void* data,
+    size_t len) {
+    if (!engine || !peer_endpoint || !key_str) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    const auto k = kvcache::HashStringToBlockKey(key_str);
+    return kvcache_c_push_to_peer(engine, peer_endpoint, k.bytes.data(), data, len);
+}
+
+int kvcache_c_prepare_receive_target(
+    kvcache_engine_t* engine,
+    size_t capacity_bytes,
+    char* out_wire_token,
+    size_t wire_cap,
+    uint64_t* out_target_id) {
+    if (!engine || capacity_bytes == 0 || !out_wire_token || wire_cap == 0) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    auto desc_or = engine->RawEngine()->PrepareReceiveTarget(capacity_bytes);
+    if (!desc_or.ok()) return static_cast<int>(desc_or.status().code());
+    const std::string wire = desc_or.value().ToWireString();
+    if (wire.size() + 1 > wire_cap) {
+        return static_cast<int>(kvcache::StatusCode::kResourceExhausted);
+    }
+    std::memcpy(out_wire_token, wire.data(), wire.size() + 1);
+    if (out_target_id) *out_target_id = desc_or.value().target_id;
+    return 0;
+}
+
+int kvcache_c_release_receive_target(
+    kvcache_engine_t* engine,
+    uint64_t target_id) {
+    if (!engine) return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    return static_cast<int>(engine->RawEngine()->ReleaseReceiveTarget(target_id).code());
+}
+
+int kvcache_c_write_peer_target(
+    kvcache_engine_t* engine,
+    const char* target_wire_token,
+    size_t remote_offset,
+    const void* src_data,
+    size_t len,
+    const uint8_t* optional_commit_key_32) {
+    if (!engine || !target_wire_token || !src_data || len == 0) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    auto desc_or = kvcache::TransferTargetDescriptor::FromWireString(target_wire_token);
+    if (!desc_or.ok()) return static_cast<int>(desc_or.status().code());
+
+    auto* raw = engine->RawEngine();
+    auto buf_or = raw->AllocateBuffer(len);
+    if (!buf_or.ok()) return static_cast<int>(buf_or.status().code());
+    auto buf = std::move(buf_or).value();
+    std::memcpy(buf.data(), src_data, len);
+
+    std::optional<kvcache::BlockKey> ck = std::nullopt;
+    if (optional_commit_key_32) ck = KeyFromRaw(optional_commit_key_32);
+    return static_cast<int>(
+        raw->WriteToPeerTarget(desc_or.value(), remote_offset, buf, ck).code());
+}
+
+int kvcache_c_save_paged_tensors(
+    kvcache_engine_t* engine,
+    const uint8_t* packed_keys_32,
+    size_t num_blocks,
+    const void* k_base_ptr,
+    const void* v_base_ptr,
+    const int32_t* block_ids,
+    size_t page_stride_bytes,
+    size_t page_copy_bytes) {
+    if (!engine) return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    if (num_blocks == 0) return 0;
+    if (!packed_keys_32 || !k_base_ptr || !block_ids) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    std::vector<kvcache::BlockKey> keys;
+    keys.reserve(num_blocks);
+    for (size_t i = 0; i < num_blocks; ++i) {
+        keys.push_back(KeyFromRaw(packed_keys_32 + i * 32));
+    }
+    const auto st = engine->transfer_engine.SavePagedBlocks(
+        *engine->RawEngine(),
+        keys,
+        k_base_ptr,
+        v_base_ptr,
+        {block_ids, num_blocks},
+        page_stride_bytes,
+        page_copy_bytes);
+    return static_cast<int>(st.code());
+}
+
+int kvcache_c_load_paged_tensors(
+    kvcache_engine_t* engine,
+    const uint8_t* packed_keys_32,
+    size_t num_blocks,
+    void* k_base_ptr,
+    void* v_base_ptr,
+    const int32_t* block_ids,
+    size_t page_stride_bytes,
+    size_t page_copy_bytes,
+    size_t* out_loaded_blocks) {
+    if (!engine || !out_loaded_blocks) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    *out_loaded_blocks = 0;
+    if (num_blocks == 0) return 0;
+    if (!packed_keys_32 || !k_base_ptr || !block_ids) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    std::vector<kvcache::BlockKey> keys;
+    keys.reserve(num_blocks);
+    for (size_t i = 0; i < num_blocks; ++i) {
+        keys.push_back(KeyFromRaw(packed_keys_32 + i * 32));
+    }
+    auto res = engine->transfer_engine.LoadPagedBlocks(
+        *engine->RawEngine(),
+        keys,
+        k_base_ptr,
+        v_base_ptr,
+        {block_ids, num_blocks},
+        page_stride_bytes,
+        page_copy_bytes);
+    if (!res.ok()) return static_cast<int>(res.status().code());
+    *out_loaded_blocks = res.value();
+    return 0;
+}
+
+int kvcache_c_push_paged_tensors(
+    kvcache_engine_t* engine,
+    const char* peer_endpoint,
+    const uint8_t* packed_keys_32,
+    size_t num_blocks,
+    const void* k_base_ptr,
+    const void* v_base_ptr,
+    const int32_t* block_ids,
+    size_t page_stride_bytes,
+    size_t page_copy_bytes) {
+    if (!engine || !peer_endpoint) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    if (num_blocks == 0) return 0;
+    if (!packed_keys_32 || !k_base_ptr || !block_ids) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    std::vector<kvcache::BlockKey> keys;
+    keys.reserve(num_blocks);
+    for (size_t i = 0; i < num_blocks; ++i) {
+        keys.push_back(KeyFromRaw(packed_keys_32 + i * 32));
+    }
+    const auto st = engine->transfer_engine.PushPagedBlocksToPeer(
+        *engine->RawEngine(),
+        peer_endpoint,
+        keys,
+        k_base_ptr,
+        v_base_ptr,
+        {block_ids, num_blocks},
+        page_stride_bytes,
+        page_copy_bytes);
+    return static_cast<int>(st.code());
 }
 
 }  // extern "C"

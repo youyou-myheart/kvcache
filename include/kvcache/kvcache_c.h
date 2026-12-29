@@ -126,6 +126,75 @@ size_t kvcache_c_export_prometheus(kvcache_engine_t* engine, char* dst_buf, size
 int kvcache_c_flush(kvcache_engine_t* engine, uint32_t timeout_ms);
 void kvcache_c_get_stats(kvcache_engine_t* engine, kvcache_c_stats_t* out_stats);
 
+// --- v0.4: Prefill-Decode (P/D) Disaggregation Direct Push & One-Sided Target Streaming ---
+size_t kvcache_c_p2p_endpoint(kvcache_engine_t* engine, char* dst_buf, size_t dst_cap);
+
+int kvcache_c_push_to_peer(
+    kvcache_engine_t* engine,
+    const char* peer_endpoint,
+    const uint8_t key_32[32],
+    const void* data,
+    size_t len);
+
+int kvcache_c_push_str_to_peer(
+    kvcache_engine_t* engine,
+    const char* peer_endpoint,
+    const char* key_str,
+    const void* data,
+    size_t len);
+
+int kvcache_c_prepare_receive_target(
+    kvcache_engine_t* engine,
+    size_t capacity_bytes,
+    char* out_wire_token,
+    size_t wire_cap,
+    uint64_t* out_target_id);
+
+int kvcache_c_release_receive_target(
+    kvcache_engine_t* engine,
+    uint64_t target_id);
+
+int kvcache_c_write_peer_target(
+    kvcache_engine_t* engine,
+    const char* target_wire_token,
+    size_t remote_offset,
+    const void* src_data,
+    size_t len,
+    const uint8_t* optional_commit_key_32);
+
+// --- v0.4: Direct Tensor data_ptr() PagedAttention Gather / Scatter / P/D Push ---
+int kvcache_c_save_paged_tensors(
+    kvcache_engine_t* engine,
+    const uint8_t* packed_keys_32,
+    size_t num_blocks,
+    const void* k_base_ptr,
+    const void* v_base_ptr,
+    const int32_t* block_ids,
+    size_t page_stride_bytes,
+    size_t page_copy_bytes);
+
+int kvcache_c_load_paged_tensors(
+    kvcache_engine_t* engine,
+    const uint8_t* packed_keys_32,
+    size_t num_blocks,
+    void* k_base_ptr,
+    void* v_base_ptr,
+    const int32_t* block_ids,
+    size_t page_stride_bytes,
+    size_t page_copy_bytes,
+    size_t* out_loaded_blocks);
+
+int kvcache_c_push_paged_tensors(
+    kvcache_engine_t* engine,
+    const char* peer_endpoint,
+    const uint8_t* packed_keys_32,
+    size_t num_blocks,
+    const void* k_base_ptr,
+    const void* v_base_ptr,
+    const int32_t* block_ids,
+    size_t page_stride_bytes,
+    size_t page_copy_bytes);
+
 #ifdef __cplusplus
 }
 #endif

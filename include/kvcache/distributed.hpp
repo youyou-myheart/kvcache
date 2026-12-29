@@ -3,11 +3,14 @@
 #include "kvcache/metrics.hpp"
 #include "kvcache/types.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace kvcache {
@@ -15,7 +18,7 @@ namespace kvcache {
 // Location of a cached block residing on a peer inference node's L1/L2 memory.
 struct RemoteBlockLocation {
     std::string node_id;
-    std::string endpoint;         // "host:port" for P2P TCP or RDMA CM
+    std::string endpoint;         // "host:port" for P2P TCP or RDMA OOB/CM
     Tier tier = Tier::kL1Memory;
     std::uint64_t remote_addr = 0;
     std::uint32_t rkey = 0;       // RDMA MR remote key (when RDMA enabled)
@@ -23,7 +26,12 @@ struct RemoteBlockLocation {
     std::uint64_t expire_ms = 0;
 };
 
-// Cluster-wide block location directory SPI (in-memory or distributed HTTP master).
+struct BlockRegistration {
+    BlockKey key;
+    RemoteBlockLocation loc;
+};
+
+// Cluster-wide block location directory SPI (in-memory or 64-shard distributed HTTP master).
 class IClusterDirectory {
 public:
     virtual ~IClusterDirectory() = default;
@@ -31,7 +39,27 @@ public:
     virtual Status RegisterBlock(const BlockKey& key, const RemoteBlockLocation& loc,
                                  std::uint32_t lease_ttl_ms = 60000) = 0;
 
+    virtual Status BatchRegisterBlocks(std::span<const BlockRegistration> items,
+                                       std::uint32_t lease_ttl_ms = 60000) {
+        Status first_err = Status::Ok();
+        for (const auto& item : items) {
+            Status s = RegisterBlock(item.key, item.loc, lease_ttl_ms);
+            if (!s.ok() && first_err.ok()) first_err = s;
+        }
+        return first_err;
+    }
+
     virtual Status UnregisterBlock(const BlockKey& key, const std::string& node_id) = 0;
+
+    virtual Status BatchUnregisterBlocks(std::span<const BlockKey> keys,
+                                         const std::string& node_id) {
+        Status first_err = Status::Ok();
+        for (const auto& k : keys) {
+            Status s = UnregisterBlock(k, node_id);
+            if (!s.ok() && first_err.ok()) first_err = s;
+        }
+        return first_err;
+    }
 
     virtual StatusOr<std::vector<RemoteBlockLocation>> Lookup(const BlockKey& key) = 0;
 
@@ -57,24 +85,117 @@ public:
     }
 };
 
-// Peer-to-peer block fetch transport (TCP zero-copy / RDMA One-Sided Read).
+// RDMA Memory Region descriptor & slab pool registration hook (caches ibv_mr per slab).
+struct RdmaMemoryRegion {
+    void* addr = nullptr;
+    std::size_t length = 0;
+    std::uint32_t lkey = 0;
+    std::uint32_t rkey = 0;
+    void* mr_handle = nullptr;
+};
+
+class IRdmaMemoryRegistrar {
+public:
+    virtual ~IRdmaMemoryRegistrar() = default;
+    virtual StatusOr<RdmaMemoryRegion> RegisterMemory(void* addr, std::size_t length) = 0;
+    virtual void DeregisterMemory(const RdmaMemoryRegion& mr) = 0;
+    virtual std::size_t RegisteredSlabCount() const noexcept { return 0; }
+};
+
+// Pre-registered remote memory window exported by a Decode node so a Prefill node
+// can stream layer-by-layer KV slices directly into Decode's L1 slab via RDMA WRITE / P2P!
+struct TransferTargetDescriptor {
+    std::string node_id;
+    std::string endpoint;
+    std::uint64_t target_id = 0;
+    std::uint64_t remote_addr = 0;
+    std::uint32_t rkey = 0;
+    std::size_t capacity = 0;
+
+    std::string ToWireString() const;
+    static StatusOr<TransferTargetDescriptor> FromWireString(std::string_view wire);
+};
+
+struct PushBlockItem {
+    BlockKey key;
+    BufferHandle buffer;
+};
+
+// Peer-to-peer block fetch & Prefill-Decode disaggregation push transport
+// (TCP Multi-Stream / RDMA One-Sided Verbs READ & WRITE).
 class IP2PTransport {
 public:
     using LocalBlockProvider = std::function<std::optional<BufferHandle>(const BlockKey&)>;
+    using IncomingBlockHandler =
+        std::function<Status(const BlockKey&, const void* data, std::size_t len)>;
+    using TargetCommitHandler = std::function<Status(const BlockKey&, BufferHandle)>;
 
     virtual ~IP2PTransport() = default;
 
     virtual std::string ListenEndpoint() const = 0;
     virtual bool SupportsRdma() const noexcept = 0;
 
+    virtual std::shared_ptr<IRdmaMemoryRegistrar> MemoryRegistrar() const noexcept {
+        return nullptr;
+    }
+
+    virtual void SetIncomingBlockHandler(IncomingBlockHandler handler) { (void)handler; }
+    virtual void SetTargetCommitHandler(TargetCommitHandler handler) { (void)handler; }
+
     virtual Status StartServer(LocalBlockProvider provider) = 0;
     virtual void StopServer() = 0;
 
-    // Fetches a block directly from a peer's L1 DRAM into caller's BufferHandle.
+    // Pull: Fetches a block directly from a peer's L1 DRAM into caller's BufferHandle.
     virtual Status FetchRemote(const RemoteBlockLocation& loc,
                                const BlockKey& key,
                                BufferHandle dst,
                                std::size_t* out_len) = 0;
+
+    // P/D Disaggregation Push (Keyed): Prefill pushes block(s) directly into Decode peer's L1 DRAM.
+    virtual Status PushRemote(const std::string& peer_endpoint,
+                              const BlockKey& key,
+                              const BufferHandle& src) {
+        (void)peer_endpoint;
+        (void)key;
+        (void)src;
+        return Status::NotSupported("PushRemote not supported by this P2P transport");
+    }
+
+    virtual Status BatchPushRemote(const std::string& peer_endpoint,
+                                   std::span<const PushBlockItem> items) {
+        Status first_err = Status::Ok();
+        for (const auto& item : items) {
+            Status s = PushRemote(peer_endpoint, item.key, item.buffer);
+            if (!s.ok() && first_err.ok()) first_err = s;
+        }
+        return first_err;
+    }
+
+    // P/D Disaggregation One-Sided Target Write (Zero-Allocation Decode Handoff):
+    virtual StatusOr<TransferTargetDescriptor> ExportReceiveTarget(
+        const std::string& node_id, BufferHandle target_buf) {
+        (void)node_id;
+        (void)target_buf;
+        return Status::NotSupported("ExportReceiveTarget not supported by this transport");
+    }
+
+    virtual Status UnexportReceiveTarget(std::uint64_t target_id) {
+        (void)target_id;
+        return Status::Ok();
+    }
+
+    virtual Status WriteRemoteTarget(const TransferTargetDescriptor& target,
+                                     std::size_t remote_offset,
+                                     const void* src_data,
+                                     std::size_t len,
+                                     const BlockKey* commit_key = nullptr) {
+        (void)target;
+        (void)remote_offset;
+        (void)src_data;
+        (void)len;
+        (void)commit_key;
+        return Status::NotSupported("WriteRemoteTarget not supported by this transport");
+    }
 };
 
 struct DirectoryServerConfig {
@@ -85,8 +206,8 @@ struct DirectoryServerConfig {
     std::string state_file;               // Optional snapshot persistence path across restarts
 };
 
-// Lightweight standalone/embeddable HTTP distributed coordinator server
-// (manages node heartbeats/leases, block directory, and cache-aware routing).
+// 64-shard concurrent HTTP distributed coordinator server
+// (manages node heartbeats/leases, sharded block directory, batch registration, and routing).
 class ClusterDirectoryServer {
 public:
     static StatusOr<std::unique_ptr<ClusterDirectoryServer>> Start(
@@ -107,6 +228,15 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+struct RdmaTransportOptions {
+    std::string bind_host = "127.0.0.1";
+    std::uint16_t bind_port = 0;
+    std::string preferred_device;          // e.g. "mlx5_0"; empty = auto-select active NIC
+    std::uint8_t ib_port = 1;
+    int gid_index = 0;
+    bool enable_soft_rdma_fallback = true; // Verified Soft-RDMA MR engine when hardware NIC absent
+};
+
 // Factories:
 std::shared_ptr<IClusterDirectory> CreateInMemoryClusterDirectory();
 
@@ -118,5 +248,13 @@ StatusOr<std::shared_ptr<IClusterDirectory>> CreateHttpClusterDirectory(
 StatusOr<std::shared_ptr<IP2PTransport>> CreateTcpP2PTransport(
     const std::string& bind_host = "127.0.0.1",
     std::uint16_t bind_port = 0);
+
+// RDMA Verbs One-Sided READ/WRITE transport (dynamic libibverbs loader on Linux +
+// multi-NIC active port discovery + MR-validated Soft-RDMA engine fallback).
+StatusOr<std::shared_ptr<IP2PTransport>> CreateRdmaP2PTransport(
+    const RdmaTransportOptions& opts = {});
+
+// Returns true if a hardware InfiniBand / RoCEv2 NIC with active port is detected via libibverbs.
+bool ProbeHardwareRdmaAvailable(std::string* out_device_name = nullptr);
 
 }  // namespace kvcache

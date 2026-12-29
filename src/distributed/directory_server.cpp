@@ -2,16 +2,19 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <sys/socket.h>
@@ -69,9 +72,25 @@ std::vector<std::string> ParseLines(const std::string& body) {
     return lines;
 }
 
+std::vector<std::string> SplitTabs(const std::string& line) {
+    std::vector<std::string> cols;
+    std::istringstream ss(line);
+    std::string c;
+    while (std::getline(ss, c, '\t')) cols.push_back(c);
+    return cols;
+}
+
 }  // namespace
 
+// 64-Shard Lock-Hierarchy-Free Distributed Directory Server:
+// - `nodes_mu` (shared_mutex): protects `nodes` map of shared_ptr<NodeEntry>
+// - `shards[64]` (shared_mutex per shard): concurrent lock-free/shared-read block lookups
+// - `NodeEntry::entry_mu` (mutex): protects per-node block reverse index
+// - `snapshot_mu` (mutex): serializes optional state_file persistence
+// No two locks above are ever nested!
 struct ClusterDirectoryServer::Impl {
+    static constexpr std::size_t kNumShards = 64;
+
     DirectoryServerConfig cfg;
     std::atomic<int> listen_fd{-1};
     std::uint16_t actual_port = 0;
@@ -79,46 +98,192 @@ struct ClusterDirectoryServer::Impl {
     std::thread accept_thread;
 
     struct NodeEntry {
-        NodeRoutingProfile profile;
-        std::uint64_t expire_ms = 0;
+        std::string node_id;
+        mutable std::mutex entry_mu;
+        std::string endpoint;
+        std::atomic<double> load_factor{0.0};
+        std::atomic<std::uint64_t> expire_ms{0};
         std::unordered_map<BlockKey, Tier, BlockKeyHash> blocks;
     };
 
-    mutable std::mutex mu;
-    std::unordered_map<std::string, NodeEntry> nodes;
-    std::unordered_map<BlockKey, std::vector<RemoteBlockLocation>, BlockKeyHash> block_index;
-    std::unordered_map<BlockKey, std::uint64_t, BlockKeyHash> block_heat;
+    struct BlockShard {
+        mutable std::shared_mutex mu;
+        std::unordered_map<BlockKey, std::vector<RemoteBlockLocation>, BlockKeyHash> index;
+    };
 
+    mutable std::shared_mutex nodes_mu;
+    std::unordered_map<std::string, std::shared_ptr<NodeEntry>> nodes;
+    std::array<BlockShard, kNumShards> shards;
+    std::mutex snapshot_mu;
+
+    std::atomic<std::uint64_t> last_reap_ms{0};
     std::atomic<std::uint64_t> registrations_total{0};
+    std::atomic<std::uint64_t> batch_registrations_total{0};
     std::atomic<std::uint64_t> lookups_total{0};
     std::atomic<std::uint64_t> routes_total{0};
     std::atomic<std::uint64_t> reaped_nodes_total{0};
     std::atomic<std::uint64_t> rr_counter{0};
 
-    void SaveStateSnapshotLocked() {
+    static std::size_t ShardFor(const BlockKey& k) noexcept {
+        return static_cast<std::size_t>(k.FastHash64()) % kNumShards;
+    }
+
+    std::shared_ptr<NodeEntry> GetOrCreateNode(const std::string& node_id,
+                                               const std::string& endpoint,
+                                               std::uint64_t min_expire_ms) {
+        std::shared_ptr<NodeEntry> entry;
+        {
+            std::shared_lock<std::shared_mutex> slk(nodes_mu);
+            auto it = nodes.find(node_id);
+            if (it != nodes.end()) entry = it->second;
+        }
+        if (!entry) {
+            std::unique_lock<std::shared_mutex> ulk(nodes_mu);
+            auto& slot = nodes[node_id];
+            if (!slot) {
+                slot = std::make_shared<NodeEntry>();
+                slot->node_id = node_id;
+            }
+            entry = slot;
+        }
+
+        std::uint64_t cur_exp = entry->expire_ms.load(std::memory_order_relaxed);
+        while (cur_exp < min_expire_ms &&
+               !entry->expire_ms.compare_exchange_weak(cur_exp, min_expire_ms)) {
+        }
+        if (!endpoint.empty()) {
+            std::lock_guard<std::mutex> elk(entry->entry_mu);
+            entry->endpoint = endpoint;
+        }
+        return entry;
+    }
+
+    void RemoveNodeBlocksFromShards(const std::string& node_id,
+                                    const std::vector<BlockKey>& keys) {
+        std::array<std::vector<BlockKey>, kNumShards> grouped;
+        for (const auto& k : keys) {
+            grouped[ShardFor(k)].push_back(k);
+        }
+        for (std::size_t s = 0; s < kNumShards; ++s) {
+            if (grouped[s].empty()) continue;
+            std::unique_lock<std::shared_mutex> slk(shards[s].mu);
+            for (const auto& k : grouped[s]) {
+                auto bit = shards[s].index.find(k);
+                if (bit == shards[s].index.end()) continue;
+                auto& vec = bit->second;
+                vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                         [&](const RemoteBlockLocation& loc) {
+                                             return loc.node_id == node_id;
+                                         }),
+                          vec.end());
+                if (vec.empty()) shards[s].index.erase(bit);
+            }
+        }
+    }
+
+    void RemoveNodeById(const std::string& node_id) {
+        std::shared_ptr<NodeEntry> victim;
+        {
+            std::unique_lock<std::shared_mutex> ulk(nodes_mu);
+            auto it = nodes.find(node_id);
+            if (it == nodes.end()) return;
+            victim = std::move(it->second);
+            nodes.erase(it);
+        }
+        std::vector<BlockKey> victim_keys;
+        {
+            std::lock_guard<std::mutex> elk(victim->entry_mu);
+            victim_keys.reserve(victim->blocks.size());
+            for (const auto& [k, _tier] : victim->blocks) victim_keys.push_back(k);
+            victim->blocks.clear();
+        }
+        RemoveNodeBlocksFromShards(node_id, victim_keys);
+    }
+
+    void MaybePruneExpired(std::uint64_t now, bool force = false) {
+        if (!force) {
+            const std::uint64_t prev = last_reap_ms.load(std::memory_order_relaxed);
+            if (now < prev + 100) return;
+            std::uint64_t expected = prev;
+            if (!last_reap_ms.compare_exchange_strong(expected, now, std::memory_order_relaxed)) {
+                return;
+            }
+        } else {
+            last_reap_ms.store(now, std::memory_order_relaxed);
+        }
+
+        std::vector<std::string> dead_ids;
+        {
+            std::shared_lock<std::shared_mutex> slk(nodes_mu);
+            for (const auto& [nid, entry] : nodes) {
+                if (entry->expire_ms.load(std::memory_order_relaxed) <= now) {
+                    dead_ids.push_back(nid);
+                }
+            }
+        }
+        for (const auto& nid : dead_ids) {
+            // Re-verify expiration before removal in case a heartbeat raced in!
+            bool still_expired = false;
+            {
+                std::shared_lock<std::shared_mutex> slk(nodes_mu);
+                auto it = nodes.find(nid);
+                if (it != nodes.end() &&
+                    it->second->expire_ms.load(std::memory_order_relaxed) <= now) {
+                    still_expired = true;
+                }
+            }
+            if (still_expired) {
+                RemoveNodeById(nid);
+                reaped_nodes_total.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    void SaveStateSnapshot() {
         if (cfg.state_file.empty()) return;
+        std::vector<std::tuple<std::string, std::string, double>> snap_nodes;
+        {
+            std::shared_lock<std::shared_mutex> slk(nodes_mu);
+            snap_nodes.reserve(nodes.size());
+            for (const auto& [nid, entry] : nodes) {
+                std::string ep;
+                {
+                    std::lock_guard<std::mutex> elk(entry->entry_mu);
+                    ep = entry->endpoint;
+                }
+                snap_nodes.emplace_back(
+                    nid, std::move(ep), entry->load_factor.load(std::memory_order_relaxed));
+            }
+        }
+
+        std::ostringstream content;
+        for (const auto& [nid, ep, load] : snap_nodes) {
+            content << "N\t" << nid << "\t" << ep << "\t" << load << "\n";
+        }
+        for (std::size_t s = 0; s < kNumShards; ++s) {
+            std::shared_lock<std::shared_mutex> slk(shards[s].mu);
+            for (const auto& [key, vec] : shards[s].index) {
+                const std::string hex = key.ToHex();
+                for (const auto& loc : vec) {
+                    content << "B\t" << hex << "\t" << loc.node_id << "\t" << loc.endpoint << "\t"
+                            << static_cast<int>(loc.tier) << "\t" << loc.remote_addr << "\t"
+                            << loc.rkey << "\t" << loc.byte_length << "\n";
+                }
+            }
+        }
+
+        std::lock_guard<std::mutex> flk(snapshot_mu);
         const std::string tmp = cfg.state_file + ".tmp";
         std::ofstream ofs(tmp, std::ios::trunc);
         if (!ofs.is_open()) return;
-
-        for (const auto& [nid, nentry] : nodes) {
-            ofs << "N\t" << nid << "\t" << nentry.profile.endpoint << "\t"
-                << nentry.profile.load_factor << "\n";
-        }
-        for (const auto& [key, vec] : block_index) {
-            const std::string hex = key.ToHex();
-            for (const auto& loc : vec) {
-                ofs << "B\t" << hex << "\t" << loc.node_id << "\t" << loc.endpoint << "\t"
-                    << static_cast<int>(loc.tier) << "\t" << loc.remote_addr << "\t"
-                    << loc.rkey << "\t" << loc.byte_length << "\n";
-            }
-        }
+        const std::string data = content.str();
+        ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
         ofs.close();
         std::error_code ec;
         std::filesystem::rename(tmp, cfg.state_file, ec);
     }
 
-    void LoadStateSnapshotLocked() {
+    void LoadStateSnapshot() {
         if (cfg.state_file.empty() || !std::filesystem::exists(cfg.state_file)) return;
         std::ifstream ifs(cfg.state_file);
         if (!ifs.is_open()) return;
@@ -127,17 +292,11 @@ struct ClusterDirectoryServer::Impl {
         const std::uint64_t exp = now + cfg.default_lease_ttl_ms;
         std::string line;
         while (std::getline(ifs, line)) {
-            std::vector<std::string> cols;
-            std::istringstream ss(line);
-            std::string c;
-            while (std::getline(ss, c, '\t')) cols.push_back(c);
+            const auto cols = SplitTabs(line);
             if (cols.empty()) continue;
             if (cols[0] == "N" && cols.size() >= 4) {
-                auto& ne = nodes[cols[1]];
-                ne.profile.node_id = cols[1];
-                ne.profile.endpoint = cols[2];
-                ne.profile.load_factor = std::stod(cols[3]);
-                ne.expire_ms = exp;
+                auto ne = GetOrCreateNode(cols[1], cols[2], exp);
+                ne->load_factor.store(std::stod(cols[3]), std::memory_order_relaxed);
             } else if (cols[0] == "B" && cols.size() >= 8) {
                 auto k = BlockKey::FromHex(cols[1]);
                 if (!k.has_value()) continue;
@@ -149,43 +308,61 @@ struct ClusterDirectoryServer::Impl {
                 loc.rkey = static_cast<std::uint32_t>(std::stoul(cols[6]));
                 loc.byte_length = std::stoull(cols[7]);
                 loc.expire_ms = exp;
-                nodes[loc.node_id].profile.node_id = loc.node_id;
-                if (!loc.endpoint.empty()) nodes[loc.node_id].profile.endpoint = loc.endpoint;
-                nodes[loc.node_id].expire_ms = exp;
-                nodes[loc.node_id].blocks[*k] = loc.tier;
-                block_index[*k].push_back(std::move(loc));
+
+                auto ne = GetOrCreateNode(loc.node_id, loc.endpoint, exp);
+                {
+                    std::lock_guard<std::mutex> elk(ne->entry_mu);
+                    ne->blocks[*k] = loc.tier;
+                }
+                auto& shard = shards[ShardFor(*k)];
+                std::unique_lock<std::shared_mutex> slk(shard.mu);
+                shard.index[*k].push_back(std::move(loc));
             }
         }
     }
 
-    void PruneExpiredLocked(std::uint64_t now) {
-        std::vector<std::string> dead_nodes;
-        for (const auto& [nid, entry] : nodes) {
-            if (entry.expire_ms <= now) dead_nodes.push_back(nid);
-        }
-        for (const auto& nid : dead_nodes) {
-            RemoveNodeLocked(nid);
-            reaped_nodes_total.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
+    void ApplyBatchRegistrations(const std::vector<BlockRegistration>& regs, std::uint64_t now) {
+        if (regs.empty()) return;
 
-    void RemoveNodeLocked(const std::string& node_id) {
-        auto nit = nodes.find(node_id);
-        if (nit == nodes.end()) return;
-        for (const auto& [k, _tier] : nit->second.blocks) {
-            auto bit = block_index.find(k);
-            if (bit == block_index.end()) continue;
-            auto& vec = bit->second;
-            vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const RemoteBlockLocation& loc) {
-                          return loc.node_id == node_id;
-                      }),
-                      vec.end());
-            if (vec.empty()) {
-                block_index.erase(bit);
-                block_heat.erase(k);
+        // 1. Update node entries & reverse block tables per node_id (flat locking).
+        std::unordered_map<std::string, std::vector<const BlockRegistration*>> by_node;
+        for (const auto& r : regs) {
+            by_node[r.loc.node_id].push_back(&r);
+        }
+        for (const auto& [nid, items] : by_node) {
+            std::uint64_t max_exp = 0;
+            std::string ep;
+            for (const auto* item : items) {
+                if (item->loc.expire_ms > max_exp) max_exp = item->loc.expire_ms;
+                if (!item->loc.endpoint.empty()) ep = item->loc.endpoint;
+            }
+            auto ne = GetOrCreateNode(nid, ep, max_exp);
+            std::lock_guard<std::mutex> elk(ne->entry_mu);
+            for (const auto* item : items) {
+                ne->blocks[item->key] = item->loc.tier;
             }
         }
-        nodes.erase(nit);
+
+        // 2. Group by shard (0..63) so each affected shard lock is taken once!
+        std::array<std::vector<const BlockRegistration*>, kNumShards> by_shard;
+        for (const auto& r : regs) {
+            by_shard[ShardFor(r.key)].push_back(&r);
+        }
+        for (std::size_t s = 0; s < kNumShards; ++s) {
+            if (by_shard[s].empty()) continue;
+            std::unique_lock<std::shared_mutex> slk(shards[s].mu);
+            for (const auto* item : by_shard[s]) {
+                auto& vec = shards[s].index[item->key];
+                vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                         [&](const RemoteBlockLocation& e) {
+                                             return e.expire_ms <= now ||
+                                                    e.node_id == item->loc.node_id;
+                                         }),
+                          vec.end());
+                vec.push_back(item->loc);
+            }
+        }
+        registrations_total.fetch_add(regs.size(), std::memory_order_relaxed);
     }
 
     std::string BuildHttpResponse(int status_code, const std::string& reason,
@@ -209,24 +386,30 @@ struct ClusterDirectoryServer::Impl {
         }
 
         if (method == "GET" && uri == "/metrics") {
+            MaybePruneExpired(NowMs(), /*force=*/true);
             std::size_t live_nodes = 0;
-            std::size_t total_blocks = 0;
             {
-                std::lock_guard<std::mutex> lock(mu);
-                PruneExpiredLocked(NowMs());
+                std::shared_lock<std::shared_mutex> nlk(nodes_mu);
                 live_nodes = nodes.size();
-                total_blocks = block_index.size();
+            }
+            std::size_t total_blocks = 0;
+            for (std::size_t s = 0; s < kNumShards; ++s) {
+                std::shared_lock<std::shared_mutex> slk(shards[s].mu);
+                total_blocks += shards[s].index.size();
             }
             std::ostringstream m;
             m << "# HELP kvcache_master_live_nodes Number of healthy registered inference nodes.\n"
               << "# TYPE kvcache_master_live_nodes gauge\n"
               << "kvcache_master_live_nodes " << live_nodes << "\n"
-              << "# HELP kvcache_master_registered_blocks Distinct BlockKeys tracked in cluster directory.\n"
+              << "# HELP kvcache_master_registered_blocks Distinct BlockKeys tracked across 64 directory shards.\n"
               << "# TYPE kvcache_master_registered_blocks gauge\n"
               << "kvcache_master_registered_blocks " << total_blocks << "\n"
               << "# HELP kvcache_master_registrations_total Total block registrations.\n"
               << "# TYPE kvcache_master_registrations_total counter\n"
               << "kvcache_master_registrations_total " << registrations_total.load() << "\n"
+              << "# HELP kvcache_master_batch_registrations_total Total batched block registration RPCs.\n"
+              << "# TYPE kvcache_master_batch_registrations_total counter\n"
+              << "kvcache_master_batch_registrations_total " << batch_registrations_total.load() << "\n"
               << "# HELP kvcache_master_lookups_total Total batch lookup requests.\n"
               << "# TYPE kvcache_master_lookups_total counter\n"
               << "kvcache_master_lookups_total " << lookups_total.load() << "\n"
@@ -240,14 +423,25 @@ struct ClusterDirectoryServer::Impl {
         }
 
         if (method == "GET" && uri == "/v1/nodes") {
-            std::ostringstream out;
             const std::uint64_t now = NowMs();
-            std::lock_guard<std::mutex> lock(mu);
-            PruneExpiredLocked(now);
-            for (const auto& [nid, entry] : nodes) {
-                const std::uint64_t rem = entry.expire_ms > now ? (entry.expire_ms - now) : 0;
-                out << nid << "\t" << entry.profile.endpoint << "\t"
-                    << entry.profile.load_factor << "\t" << rem << "\n";
+            MaybePruneExpired(now, /*force=*/true);
+            std::vector<std::shared_ptr<NodeEntry>> snap;
+            {
+                std::shared_lock<std::shared_mutex> nlk(nodes_mu);
+                snap.reserve(nodes.size());
+                for (const auto& [_, e] : nodes) snap.push_back(e);
+            }
+            std::ostringstream out;
+            for (const auto& entry : snap) {
+                std::string ep;
+                {
+                    std::lock_guard<std::mutex> elk(entry->entry_mu);
+                    ep = entry->endpoint;
+                }
+                const std::uint64_t exp = entry->expire_ms.load(std::memory_order_relaxed);
+                const std::uint64_t rem = exp > now ? (exp - now) : 0;
+                out << entry->node_id << "\t" << ep << "\t"
+                    << entry->load_factor.load(std::memory_order_relaxed) << "\t" << rem << "\n";
             }
             return BuildHttpResponse(200, "OK", out.str(), keep_alive);
         }
@@ -255,31 +449,32 @@ struct ClusterDirectoryServer::Impl {
         if (method == "POST" && uri == "/v1/node/heartbeat") {
             auto kv = ParseKvLines(body);
             const std::string node_id = kv["node_id"];
-            if (node_id.empty()) return BuildHttpResponse(400, "Bad Request", "missing node_id\n", keep_alive);
+            if (node_id.empty()) {
+                return BuildHttpResponse(400, "Bad Request", "missing node_id\n", keep_alive);
+            }
             const std::uint32_t ttl =
                 kv.count("ttl_ms") ? static_cast<std::uint32_t>(std::stoul(kv["ttl_ms"]))
                                    : cfg.default_lease_ttl_ms;
             const double load = kv.count("load") ? std::stod(kv["load"]) : 0.0;
             const std::uint64_t now = NowMs();
+            const std::uint64_t exp = now + (ttl > 0 ? ttl : cfg.default_lease_ttl_ms);
 
-            std::lock_guard<std::mutex> lock(mu);
-            PruneExpiredLocked(now);
-            auto& entry = nodes[node_id];
-            entry.profile.node_id = node_id;
-            if (!kv["endpoint"].empty()) entry.profile.endpoint = kv["endpoint"];
-            entry.profile.load_factor = load;
-            entry.expire_ms = now + (ttl > 0 ? ttl : cfg.default_lease_ttl_ms);
-            SaveStateSnapshotLocked();
+            MaybePruneExpired(now);
+            auto entry = GetOrCreateNode(node_id, kv["endpoint"], exp);
+            entry->expire_ms.store(exp, std::memory_order_relaxed);
+            entry->load_factor.store(load, std::memory_order_relaxed);
+            SaveStateSnapshot();
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
 
         if (method == "POST" && uri == "/v1/node/leave") {
             auto kv = ParseKvLines(body);
             const std::string node_id = kv["node_id"];
-            if (node_id.empty()) return BuildHttpResponse(400, "Bad Request", "missing node_id\n", keep_alive);
-            std::lock_guard<std::mutex> lock(mu);
-            RemoveNodeLocked(node_id);
-            SaveStateSnapshotLocked();
+            if (node_id.empty()) {
+                return BuildHttpResponse(400, "Bad Request", "missing node_id\n", keep_alive);
+            }
+            RemoveNodeById(node_id);
+            SaveStateSnapshot();
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
 
@@ -296,31 +491,50 @@ struct ClusterDirectoryServer::Impl {
             const std::uint64_t now = NowMs();
             const std::uint64_t exp = now + (ttl > 0 ? ttl : cfg.default_lease_ttl_ms);
 
-            RemoteBlockLocation loc;
-            loc.node_id = node_id;
-            loc.endpoint = kv["endpoint"];
-            loc.tier = static_cast<Tier>(kv.count("tier") ? std::stoi(kv["tier"]) : 1);
-            loc.remote_addr = kv.count("remote_addr") ? std::stoull(kv["remote_addr"]) : 0;
-            loc.rkey = kv.count("rkey") ? static_cast<std::uint32_t>(std::stoul(kv["rkey"])) : 0;
-            loc.byte_length = kv.count("byte_length") ? std::stoull(kv["byte_length"]) : 0;
-            loc.expire_ms = exp;
+            BlockRegistration reg;
+            reg.key = *key_opt;
+            reg.loc.node_id = node_id;
+            reg.loc.endpoint = kv["endpoint"];
+            reg.loc.tier = static_cast<Tier>(kv.count("tier") ? std::stoi(kv["tier"]) : 1);
+            reg.loc.remote_addr = kv.count("remote_addr") ? std::stoull(kv["remote_addr"]) : 0;
+            reg.loc.rkey = kv.count("rkey") ? static_cast<std::uint32_t>(std::stoul(kv["rkey"])) : 0;
+            reg.loc.byte_length = kv.count("byte_length") ? std::stoull(kv["byte_length"]) : 0;
+            reg.loc.expire_ms = exp;
 
-            std::lock_guard<std::mutex> lock(mu);
-            PruneExpiredLocked(now);
-            auto& nentry = nodes[node_id];
-            nentry.profile.node_id = node_id;
-            if (!loc.endpoint.empty()) nentry.profile.endpoint = loc.endpoint;
-            if (nentry.expire_ms < exp) nentry.expire_ms = exp;
-            nentry.blocks[*key_opt] = loc.tier;
+            MaybePruneExpired(now);
+            ApplyBatchRegistrations({reg}, now);
+            SaveStateSnapshot();
+            return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
+        }
 
-            auto& vec = block_index[*key_opt];
-            vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const RemoteBlockLocation& e) {
-                          return e.expire_ms <= now || e.node_id == node_id;
-                      }),
-                      vec.end());
-            vec.push_back(std::move(loc));
-            registrations_total.fetch_add(1, std::memory_order_relaxed);
-            SaveStateSnapshotLocked();
+        if (method == "POST" && uri == "/v1/block/batch_register") {
+            const auto lines = ParseLines(body);
+            const std::uint64_t now = NowMs();
+            std::vector<BlockRegistration> regs;
+            regs.reserve(lines.size());
+            for (const auto& ln : lines) {
+                const auto cols = SplitTabs(ln);
+                if (cols.size() < 7) continue;
+                auto key_opt = BlockKey::FromHex(cols[0]);
+                if (!key_opt.has_value() || cols[1].empty()) continue;
+                const std::uint32_t ttl =
+                    (cols.size() >= 8) ? static_cast<std::uint32_t>(std::stoul(cols[7]))
+                                       : cfg.default_lease_ttl_ms;
+                BlockRegistration reg;
+                reg.key = *key_opt;
+                reg.loc.node_id = cols[1];
+                reg.loc.endpoint = cols[2];
+                reg.loc.tier = static_cast<Tier>(std::stoi(cols[3]));
+                reg.loc.remote_addr = std::stoull(cols[4]);
+                reg.loc.rkey = static_cast<std::uint32_t>(std::stoul(cols[5]));
+                reg.loc.byte_length = std::stoull(cols[6]);
+                reg.loc.expire_ms = now + (ttl > 0 ? ttl : cfg.default_lease_ttl_ms);
+                regs.push_back(std::move(reg));
+            }
+            MaybePruneExpired(now);
+            ApplyBatchRegistrations(regs, now);
+            batch_registrations_total.fetch_add(1, std::memory_order_relaxed);
+            SaveStateSnapshot();
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
 
@@ -331,67 +545,104 @@ struct ClusterDirectoryServer::Impl {
             if (!key_opt.has_value() || node_id.empty()) {
                 return BuildHttpResponse(400, "Bad Request", "missing key or node_id\n", keep_alive);
             }
-            std::lock_guard<std::mutex> lock(mu);
-            auto nit = nodes.find(node_id);
-            if (nit != nodes.end()) nit->second.blocks.erase(*key_opt);
-            auto bit = block_index.find(*key_opt);
-            if (bit != block_index.end()) {
-                auto& vec = bit->second;
-                vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const RemoteBlockLocation& e) {
-                              return e.node_id == node_id;
-                          }),
-                          vec.end());
-                if (vec.empty()) {
-                    block_index.erase(bit);
-                    block_heat.erase(*key_opt);
-                }
+            std::shared_ptr<NodeEntry> ne;
+            {
+                std::shared_lock<std::shared_mutex> slk(nodes_mu);
+                auto it = nodes.find(node_id);
+                if (it != nodes.end()) ne = it->second;
             }
-            SaveStateSnapshotLocked();
+            if (ne) {
+                std::lock_guard<std::mutex> elk(ne->entry_mu);
+                ne->blocks.erase(*key_opt);
+            }
+            RemoveNodeBlocksFromShards(node_id, {*key_opt});
+            SaveStateSnapshot();
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
 
+        if (method == "POST" && uri == "/v1/block/batch_unregister") {
+            const auto lines = ParseLines(body);
+            if (lines.empty() || lines[0].rfind("node_id=", 0) != 0) {
+                return BuildHttpResponse(400, "Bad Request", "missing node_id header\n", keep_alive);
+            }
+            const std::string node_id = lines[0].substr(8);
+            std::vector<BlockKey> keys;
+            keys.reserve(lines.size() - 1);
+            for (std::size_t i = 1; i < lines.size(); ++i) {
+                if (auto k = BlockKey::FromHex(lines[i]); k.has_value()) {
+                    keys.push_back(*k);
+                }
+            }
+            std::shared_ptr<NodeEntry> ne;
+            {
+                std::shared_lock<std::shared_mutex> slk(nodes_mu);
+                auto it = nodes.find(node_id);
+                if (it != nodes.end()) ne = it->second;
+            }
+            if (ne) {
+                std::lock_guard<std::mutex> elk(ne->entry_mu);
+                for (const auto& k : keys) ne->blocks.erase(k);
+            }
+            RemoveNodeBlocksFromShards(node_id, keys);
+            SaveStateSnapshot();
+            return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
+        }
+
+        // Pure shared-lock 64-shard concurrent read path!
         if (method == "POST" && uri == "/v1/block/lookup") {
             const auto hex_keys = ParseLines(body);
             const std::uint64_t now = NowMs();
             lookups_total.fetch_add(1, std::memory_order_relaxed);
             const std::uint64_t rr = rr_counter.fetch_add(1, std::memory_order_relaxed);
+            MaybePruneExpired(now);
+
+            // Snapshot live node load factors once under shared_lock (flat locking!).
+            std::unordered_map<std::string, double> live_loads;
+            {
+                std::shared_lock<std::shared_mutex> nlk(nodes_mu);
+                live_loads.reserve(nodes.size());
+                for (const auto& [nid, entry] : nodes) {
+                    if (entry->expire_ms.load(std::memory_order_relaxed) > now) {
+                        live_loads.emplace(nid, entry->load_factor.load(std::memory_order_relaxed));
+                    }
+                }
+            }
 
             std::ostringstream out;
-            std::lock_guard<std::mutex> lock(mu);
-            PruneExpiredLocked(now);
             for (const auto& h : hex_keys) {
                 auto key_opt = BlockKey::FromHex(h);
                 if (!key_opt.has_value()) {
                     out << "\n";
                     continue;
                 }
-                auto bit = block_index.find(*key_opt);
-                if (bit == block_index.end()) {
-                    out << "\n";
-                    continue;
+                const auto& shard = shards[ShardFor(*key_opt)];
+                std::vector<RemoteBlockLocation> live_locs;
+                {
+                    std::shared_lock<std::shared_mutex> slk(shard.mu);
+                    auto bit = shard.index.find(*key_opt);
+                    if (bit != shard.index.end()) {
+                        live_locs.reserve(bit->second.size());
+                        for (const auto& loc : bit->second) {
+                            if (loc.expire_ms > now && live_loads.find(loc.node_id) != live_loads.end()) {
+                                live_locs.push_back(loc);
+                            }
+                        }
+                    }
                 }
-                auto& vec = bit->second;
-                vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const RemoteBlockLocation& e) {
-                              return e.expire_ms <= now || nodes.find(e.node_id) == nodes.end();
-                          }),
-                          vec.end());
-                if (vec.empty()) {
+                if (live_locs.empty()) {
                     out << "\n";
                     continue;
                 }
 
-                // Track heat and order peers by lowest load + round-robin offset
-                // so hot System Prompt replicas share NIC bandwidth evenly!
-                ++block_heat[*key_opt];
                 std::vector<const RemoteBlockLocation*> ordered;
-                ordered.reserve(vec.size());
-                for (std::size_t i = 0; i < vec.size(); ++i) {
-                    ordered.push_back(&vec[(i + rr) % vec.size()]);
+                ordered.reserve(live_locs.size());
+                for (std::size_t i = 0; i < live_locs.size(); ++i) {
+                    ordered.push_back(&live_locs[(i + rr) % live_locs.size()]);
                 }
                 std::stable_sort(ordered.begin(), ordered.end(),
-                                 [this](const RemoteBlockLocation* a, const RemoteBlockLocation* b) {
-                                     return nodes[a->node_id].profile.load_factor <
-                                            nodes[b->node_id].profile.load_factor;
+                                 [&live_loads](const RemoteBlockLocation* a,
+                                               const RemoteBlockLocation* b) {
+                                     return live_loads[a->node_id] < live_loads[b->node_id];
                                  });
 
                 bool first = true;
@@ -418,31 +669,46 @@ struct ClusterDirectoryServer::Impl {
             routes_total.fetch_add(1, std::memory_order_relaxed);
 
             const std::uint64_t now = NowMs();
-            std::lock_guard<std::mutex> lock(mu);
-            PruneExpiredLocked(now);
-            if (nodes.empty()) {
+            MaybePruneExpired(now, /*force=*/true);
+
+            std::vector<std::shared_ptr<NodeEntry>> live_nodes;
+            {
+                std::shared_lock<std::shared_mutex> nlk(nodes_mu);
+                live_nodes.reserve(nodes.size());
+                for (const auto& [_, entry] : nodes) {
+                    if (entry->expire_ms.load(std::memory_order_relaxed) > now) {
+                        live_nodes.push_back(entry);
+                    }
+                }
+            }
+            if (live_nodes.empty()) {
                 return BuildHttpResponse(503, "Service Unavailable", "no live nodes\n", keep_alive);
             }
 
             bool has_best = false;
             RoutingDecision best;
-            for (const auto& [nid, nentry] : nodes) {
+            for (const auto& nentry : live_nodes) {
                 std::size_t hits = 0;
                 double affinity = 0.0;
-                for (const auto& k : prefix_keys) {
-                    auto it = nentry.blocks.find(k);
-                    if (it == nentry.blocks.end()) break;
-                    ++hits;
-                    if (it->second == Tier::kL1Memory || it->second == Tier::kShmL1) affinity += 2.0;
-                    else if (it->second == Tier::kL2Nvme) affinity += 1.0;
-                    else affinity += 0.3;
+                std::string ep;
+                {
+                    std::lock_guard<std::mutex> elk(nentry->entry_mu);
+                    ep = nentry->endpoint;
+                    for (const auto& k : prefix_keys) {
+                        auto it = nentry->blocks.find(k);
+                        if (it == nentry->blocks.end()) break;
+                        ++hits;
+                        if (it->second == Tier::kL1Memory || it->second == Tier::kShmL1) affinity += 2.0;
+                        else if (it->second == Tier::kL2Nvme) affinity += 1.0;
+                        else affinity += 0.3;
+                    }
                 }
-                const double score =
-                    affinity - cfg.router_load_penalty_weight * nentry.profile.load_factor;
+                const double load = nentry->load_factor.load(std::memory_order_relaxed);
+                const double score = affinity - cfg.router_load_penalty_weight * load;
                 if (!has_best || score > best.score) {
                     has_best = true;
-                    best.node_id = nentry.profile.node_id;
-                    best.endpoint = nentry.profile.endpoint;
+                    best.node_id = nentry->node_id;
+                    best.endpoint = std::move(ep);
                     best.estimated_prefix_hits = hits;
                     best.score = score;
                 }
@@ -460,7 +726,6 @@ struct ClusterDirectoryServer::Impl {
         return BuildHttpResponse(404, "Not Found", "unknown endpoint\n", keep_alive);
     }
 
-    // Supports persistent HTTP/1.1 Keep-Alive requests on a single socket!
     void HandleClient(int client_fd) {
         int one = 1;
         ::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -568,10 +833,7 @@ StatusOr<std::unique_ptr<ClusterDirectoryServer>> ClusterDirectoryServer::Start(
     const DirectoryServerConfig& cfg) {
     auto impl = std::make_unique<Impl>();
     impl->cfg = cfg;
-    {
-        std::lock_guard<std::mutex> lk(impl->mu);
-        impl->LoadStateSnapshotLocked();
-    }
+    impl->LoadStateSnapshot();
 
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return Status::IoError("failed to create directory server socket");

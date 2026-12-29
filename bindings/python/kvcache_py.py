@@ -1,9 +1,34 @@
 """Python zero-copy ctypes wrapper over libkvcache_c for inference engines."""
+from __future__ import annotations
 
 import ctypes
 import platform
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
+
+
+def resolve_raw_data_ptr(obj: Any) -> Tuple[int, Any]:
+    """Resolves a raw C/GPU memory pointer from torch.Tensor, numpy.ndarray,
+    ZeroCopyBuffer, ctypes buffer, bytearray/memoryview, or int address.
+    Returns (address_int, keepalive_owner).
+    """
+    if obj is None:
+        return 0, None
+    if isinstance(obj, int):
+        return obj, None
+    if hasattr(obj, "data_ptr"):
+        dp = obj.data_ptr
+        addr = dp() if callable(dp) else int(dp)
+        return int(addr), obj
+    if hasattr(obj, "ctypes") and hasattr(obj.ctypes, "data"):
+        return int(obj.ctypes.data), obj
+    if isinstance(obj, (bytearray, memoryview)):
+        mv = memoryview(obj).cast("B")
+        c_arr = (ctypes.c_uint8 * len(mv)).from_buffer(mv)
+        return ctypes.addressof(c_arr), (obj, mv, c_arr)
+    if isinstance(obj, ctypes.Array) or isinstance(obj, ctypes._SimpleCData):
+        return ctypes.addressof(obj), obj
+    raise TypeError(f"Unsupported tensor/buffer pointer object: {type(obj)!r}")
 
 
 class KVCacheConfig(ctypes.Structure):
@@ -137,6 +162,44 @@ class KVCacheClient:
         self._lib.kvcache_c_get_str.argtypes = [
             ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_int)
+        ]
+        self._lib.kvcache_c_p2p_endpoint.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t
+        ]
+        self._lib.kvcache_c_p2p_endpoint.restype = ctypes.c_size_t
+        self._lib.kvcache_c_push_to_peer.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_void_p, ctypes.c_size_t
+        ]
+        self._lib.kvcache_c_push_str_to_peer.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+            ctypes.c_void_p, ctypes.c_size_t
+        ]
+        self._lib.kvcache_c_prepare_receive_target.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p,
+            ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64)
+        ]
+        self._lib.kvcache_c_release_receive_target.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint64
+        ]
+        self._lib.kvcache_c_write_peer_target.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint8)
+        ]
+        self._lib.kvcache_c_save_paged_tensors.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_size_t, ctypes.c_size_t
+        ]
+        self._lib.kvcache_c_load_paged_tensors.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)
+        ]
+        self._lib.kvcache_c_push_paged_tensors.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.c_size_t
         ]
 
         self._handle = ctypes.c_void_p()
@@ -312,6 +375,171 @@ class KVCacheClient:
         if val is None:
             raise KeyError(key)
         return val
+
+    def p2p_endpoint(self) -> str:
+        buf = ctypes.create_string_buffer(256)
+        n = self._lib.kvcache_c_p2p_endpoint(self._handle, buf, 256)
+        return buf.raw[:n].decode("utf-8")
+
+    def push_to_peer(self, peer_endpoint: str, key: bytes, data: bytes) -> None:
+        k = (ctypes.c_uint8 * 32).from_buffer_copy(key)
+        rc = self._lib.kvcache_c_push_to_peer(
+            self._handle, peer_endpoint.encode(), k, data, len(data)
+        )
+        if rc != 0:
+            raise RuntimeError(f"kvcache_c_push_to_peer failed with code {rc}")
+
+    def push_str_to_peer(self, peer_endpoint: str, key_str: str, data: bytes) -> None:
+        rc = self._lib.kvcache_c_push_str_to_peer(
+            self._handle, peer_endpoint.encode(), key_str.encode(), data, len(data)
+        )
+        if rc != 0:
+            raise RuntimeError(f"kvcache_c_push_str_to_peer failed with code {rc}")
+
+    def prepare_receive_target(self, capacity_bytes: int) -> Tuple[str, int]:
+        wire_buf = ctypes.create_string_buffer(512)
+        tid = ctypes.c_uint64(0)
+        rc = self._lib.kvcache_c_prepare_receive_target(
+            self._handle, capacity_bytes, wire_buf, 512, ctypes.byref(tid)
+        )
+        if rc != 0:
+            raise RuntimeError(f"kvcache_c_prepare_receive_target failed with code {rc}")
+        return wire_buf.value.decode("utf-8"), int(tid.value)
+
+    def release_receive_target(self, target_id: int) -> None:
+        rc = self._lib.kvcache_c_release_receive_target(self._handle, ctypes.c_uint64(target_id))
+        if rc != 0:
+            raise RuntimeError(f"kvcache_c_release_receive_target failed with code {rc}")
+
+    def write_peer_target(
+        self,
+        target_wire_token: str,
+        remote_offset: int,
+        src_data_or_ptr: Any,
+        length: Optional[int] = None,
+        commit_key: Optional[bytes] = None,
+    ) -> None:
+        ck_ptr = (ctypes.c_uint8 * 32).from_buffer_copy(commit_key) if commit_key else None
+        if isinstance(src_data_or_ptr, bytes):
+            nbytes = len(src_data_or_ptr) if length is None else length
+            src_arg: Any = src_data_or_ptr
+            keep = None
+        else:
+            addr, keep = resolve_raw_data_ptr(src_data_or_ptr)
+            if length is None:
+                raise ValueError("length is required when passing raw tensor/buffer pointer")
+            nbytes = length
+            src_arg = ctypes.c_void_p(addr)
+        _ = keep
+        rc = self._lib.kvcache_c_write_peer_target(
+            self._handle, target_wire_token.encode(), remote_offset, src_arg, nbytes, ck_ptr
+        )
+        if rc != 0:
+            raise RuntimeError(f"kvcache_c_write_peer_target failed with code {rc}")
+
+    def save_paged_tensors(
+        self,
+        keys: List[bytes],
+        k_tensor_or_ptr: Any,
+        block_ids: List[int],
+        page_stride_bytes: int,
+        page_copy_bytes: int = 0,
+        v_tensor_or_ptr: Any = None,
+    ) -> None:
+        if not keys:
+            return
+        if len(keys) != len(block_ids):
+            raise ValueError("keys and block_ids must have identical length")
+        copy_bytes = page_copy_bytes if page_copy_bytes > 0 else page_stride_bytes
+        packed = b"".join(keys)
+        k_arr = (ctypes.c_uint8 * len(packed)).from_buffer_copy(packed)
+        b_arr = (ctypes.c_int32 * len(block_ids))(*block_ids)
+        k_ptr, k_keep = resolve_raw_data_ptr(k_tensor_or_ptr)
+        v_ptr, v_keep = resolve_raw_data_ptr(v_tensor_or_ptr)
+        _ = (k_keep, v_keep)
+        rc = self._lib.kvcache_c_save_paged_tensors(
+            self._handle,
+            k_arr,
+            len(keys),
+            ctypes.c_void_p(k_ptr),
+            ctypes.c_void_p(v_ptr) if v_ptr else None,
+            b_arr,
+            page_stride_bytes,
+            copy_bytes,
+        )
+        if rc != 0:
+            raise RuntimeError(f"kvcache_c_save_paged_tensors failed with code {rc}")
+
+    def load_paged_tensors(
+        self,
+        keys: List[bytes],
+        k_tensor_or_ptr: Any,
+        block_ids: List[int],
+        page_stride_bytes: int,
+        page_copy_bytes: int = 0,
+        v_tensor_or_ptr: Any = None,
+    ) -> int:
+        if not keys:
+            return 0
+        if len(keys) != len(block_ids):
+            raise ValueError("keys and block_ids must have identical length")
+        copy_bytes = page_copy_bytes if page_copy_bytes > 0 else page_stride_bytes
+        packed = b"".join(keys)
+        k_arr = (ctypes.c_uint8 * len(packed)).from_buffer_copy(packed)
+        b_arr = (ctypes.c_int32 * len(block_ids))(*block_ids)
+        k_ptr, k_keep = resolve_raw_data_ptr(k_tensor_or_ptr)
+        v_ptr, v_keep = resolve_raw_data_ptr(v_tensor_or_ptr)
+        _ = (k_keep, v_keep)
+        loaded = ctypes.c_size_t(0)
+        rc = self._lib.kvcache_c_load_paged_tensors(
+            self._handle,
+            k_arr,
+            len(keys),
+            ctypes.c_void_p(k_ptr),
+            ctypes.c_void_p(v_ptr) if v_ptr else None,
+            b_arr,
+            page_stride_bytes,
+            copy_bytes,
+            ctypes.byref(loaded),
+        )
+        if rc != 0:
+            raise RuntimeError(f"kvcache_c_load_paged_tensors failed with code {rc}")
+        return int(loaded.value)
+
+    def push_paged_tensors(
+        self,
+        peer_endpoint: str,
+        keys: List[bytes],
+        k_tensor_or_ptr: Any,
+        block_ids: List[int],
+        page_stride_bytes: int,
+        page_copy_bytes: int = 0,
+        v_tensor_or_ptr: Any = None,
+    ) -> None:
+        if not keys:
+            return
+        if len(keys) != len(block_ids):
+            raise ValueError("keys and block_ids must have identical length")
+        copy_bytes = page_copy_bytes if page_copy_bytes > 0 else page_stride_bytes
+        packed = b"".join(keys)
+        k_arr = (ctypes.c_uint8 * len(packed)).from_buffer_copy(packed)
+        b_arr = (ctypes.c_int32 * len(block_ids))(*block_ids)
+        k_ptr, k_keep = resolve_raw_data_ptr(k_tensor_or_ptr)
+        v_ptr, v_keep = resolve_raw_data_ptr(v_tensor_or_ptr)
+        _ = (k_keep, v_keep)
+        rc = self._lib.kvcache_c_push_paged_tensors(
+            self._handle,
+            peer_endpoint.encode(),
+            k_arr,
+            len(keys),
+            ctypes.c_void_p(k_ptr),
+            ctypes.c_void_p(v_ptr) if v_ptr else None,
+            b_arr,
+            page_stride_bytes,
+            copy_bytes,
+        )
+        if rc != 0:
+            raise RuntimeError(f"kvcache_c_push_paged_tensors failed with code {rc}")
 
 
 def open_client(dsl: Optional[str] = None, lib_path: Optional[Path] = None) -> KVCacheClient:

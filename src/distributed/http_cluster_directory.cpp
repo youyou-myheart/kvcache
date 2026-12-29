@@ -128,11 +128,45 @@ public:
         return BroadcastMutation("/v1/block/register", body.str());
     }
 
+    Status BatchRegisterBlocks(std::span<const BlockRegistration> items,
+                               std::uint32_t lease_ttl_ms) override {
+        if (items.empty()) return Status::Ok();
+        if (items.size() == 1) {
+            return RegisterBlock(items[0].key, items[0].loc, lease_ttl_ms);
+        }
+        std::ostringstream body;
+        for (const auto& item : items) {
+            body << item.key.ToHex() << "\t"
+                 << item.loc.node_id << "\t"
+                 << item.loc.endpoint << "\t"
+                 << static_cast<int>(item.loc.tier) << "\t"
+                 << item.loc.remote_addr << "\t"
+                 << item.loc.rkey << "\t"
+                 << item.loc.byte_length << "\t"
+                 << lease_ttl_ms << "\n";
+        }
+        return BroadcastMutation("/v1/block/batch_register", body.str());
+    }
+
     Status UnregisterBlock(const BlockKey& key, const std::string& node_id) override {
         std::ostringstream body;
         body << "key=" << key.ToHex() << "\n"
              << "node_id=" << node_id << "\n";
         return BroadcastMutation("/v1/block/unregister", body.str());
+    }
+
+    Status BatchUnregisterBlocks(std::span<const BlockKey> keys,
+                                 const std::string& node_id) override {
+        if (keys.empty()) return Status::Ok();
+        if (keys.size() == 1) {
+            return UnregisterBlock(keys[0], node_id);
+        }
+        std::ostringstream body;
+        body << "node_id=" << node_id << "\n";
+        for (const auto& k : keys) {
+            body << k.ToHex() << "\n";
+        }
+        return BroadcastMutation("/v1/block/batch_unregister", body.str());
     }
 
     StatusOr<std::vector<RemoteBlockLocation>> Lookup(const BlockKey& key) override {

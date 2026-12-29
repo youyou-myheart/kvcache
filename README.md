@@ -15,10 +15,11 @@
   - `ObjectStoreBackend`：内置零依赖 HTTP/1.1 + AWS SigV4 客户端，支持 Direct Object 与 Packed Coalesced Range Read（HTTP 206），无缝对接 `fos-gateway` / AWS S3 / MinIO。
   - `CompositeBackend`：支持 L3 内多后端分级编排（如 L3a FStore Blob 热共享池 + L3b S3/fos 冷归档池 + 回源晋升）。
 - **分布式协同、压缩与推理引擎生态**：
-  - **分布式控制面与跨机 L1-to-L1 P2P 池化**：
-  - 轻量级独立协调服务 `kvcache_master`（`ClusterDirectoryServer`）+ `HttpClusterDirectory`：支持跨机节点心跳/租约、宕机自动摘除、BatchLookup 全局目录、`/healthz` & `/metrics` Prometheus 监控，以及实时全集群 Cache-Aware 路由（`POST /v1/route`）。
-  - `TcpP2PTransport`（预留 RDMA Verbs 一侧读钩子）：Prefill → Decode 跨进程/跨机直拉 L1 DRAM，节点宕机自动回退至 L3。
-  - **PagedAttention 传输与布局转换**：`PagedTransferEngine`（支持非连续物理页 Gather/Scatter + CUDA Async Stream）、`KvCodec`（LZ-Fast 无损与分组对称 INT8 量化压缩）、`TpLayoutConverter`（TP=8 → TP=4 跨并行度头维重排）。
+  - **64 分片高并发分布式控制面与批量注册**：
+  - 轻量级独立协调服务 `kvcache_master`（64 分片 `std::shared_mutex` 无嵌套锁 `ClusterDirectoryServer`）+ `HttpClusterDirectory`：支持单 RPC 批量块注册/注销（`POST /v1/block/batch_register`）、跨机心跳/租约、宕机自动摘除、无写锁竞争全局 `BatchLookup`、`/healthz` & `/metrics` Prometheus 监控，以及实时全集群 Cache-Aware 路由（`POST /v1/route`）。
+  - **RDMA Verbs (`libibverbs`) & 多流 TCP 数据面**：`AlignedSlabPool` 物理页级 MR 预注册缓存（零热路径 `ibv_reg_mr` 开销），Linux 下自动动态探测 `libibverbs.so.1` 网卡并支持单边 `RDMA READ / WRITE`（无硬件 RDMA 时无缝回退至 MR 边界校验 Soft-RDMA 或 4 流并行 TCP `KVP4`）。
+  - **P/D 分离（Prefill-Decode Disaggregation）直推与零分配逐层流式传输**：支持 Prefill 向 Decode 节点直接批量推送（`PushToPeer / BatchPushToPeer`），以及 Decode 预注册目标显存/内存窗口（`PrepareReceiveTarget` → `WriteToPeerTargetAsync`）实现计算与单边跨机写入重叠。
+  - **PyTorch `Tensor.data_ptr()` 原生分页零拷贝与布局转换**：`PagedTransferEngine` 直接绑定 vLLM / SGLang 非连续 PagedAttention 物理页基地址与 `block_ids` 批量 Gather/Scatter/Push（彻底消除 Python `bytes` 拷贝），配合 `KvCodec`（LZ-Fast 无损与 INT8 量化）与 `TpLayoutConverter` / `MlaLayoutConverter`。
 - **可观测、冷启动预热与运维工具链**：
   - 客户端内嵌 HTTP Admin/Metrics 服务（`metrics_listen=0.0.0.0:9201`，暴露 `/healthz`、`/metrics` Prometheus 抓取端点与 `/v1/resources` 实时配额 JSON）。
   - 显式 L1 内存锁死保护（`Pin / Unpin`）、在线内存弹性扩缩容（`ResizeMemory`）与离线 `.kvpack` 快照导出/冷启动预热（`ExportPack / WarmupFromPack`）。

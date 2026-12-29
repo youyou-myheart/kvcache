@@ -1,8 +1,11 @@
 #include "kvcache/distributed.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <mutex>
+#include <shared_mutex>
+#include <sstream>
 #include <unordered_map>
 
 namespace kvcache {
@@ -20,74 +23,136 @@ public:
     Status RegisterBlock(const BlockKey& key,
                          const RemoteBlockLocation& loc,
                          std::uint32_t lease_ttl_ms) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        auto& list = table_[key];
+        BlockRegistration reg{key, loc};
+        return BatchRegisterBlocks({&reg, 1}, lease_ttl_ms);
+    }
+
+    Status BatchRegisterBlocks(std::span<const BlockRegistration> items,
+                               std::uint32_t lease_ttl_ms) override {
         const std::uint64_t now = NowMs();
         const std::uint64_t expire = now + lease_ttl_ms;
-
-        // Prune expired entries and update existing node entry if present.
-        list.erase(std::remove_if(list.begin(), list.end(), [&](const RemoteBlockLocation& e) {
-                       return e.expire_ms <= now || e.node_id == loc.node_id;
-                   }),
-                   list.end());
-
-        RemoteBlockLocation copy = loc;
-        copy.expire_ms = expire;
-        list.push_back(std::move(copy));
+        for (const auto& item : items) {
+            auto& shard = shards_[ShardFor(item.key)];
+            std::unique_lock<std::shared_mutex> lock(shard.mu);
+            auto& list = shard.table[item.key];
+            list.erase(std::remove_if(list.begin(), list.end(),
+                                      [&](const RemoteBlockLocation& e) {
+                                          return e.expire_ms <= now || e.node_id == item.loc.node_id;
+                                      }),
+                       list.end());
+            RemoteBlockLocation copy = item.loc;
+            copy.expire_ms = expire;
+            list.push_back(std::move(copy));
+        }
         return Status::Ok();
     }
 
     Status UnregisterBlock(const BlockKey& key, const std::string& node_id) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        auto it = table_.find(key);
-        if (it == table_.end()) return Status::Ok();
-        auto& list = it->second;
-        list.erase(std::remove_if(list.begin(), list.end(), [&](const RemoteBlockLocation& e) {
-                       return e.node_id == node_id;
-                   }),
-                   list.end());
-        if (list.empty()) table_.erase(it);
+        return BatchUnregisterBlocks({&key, 1}, node_id);
+    }
+
+    Status BatchUnregisterBlocks(std::span<const BlockKey> keys,
+                                 const std::string& node_id) override {
+        for (const auto& key : keys) {
+            auto& shard = shards_[ShardFor(key)];
+            std::unique_lock<std::shared_mutex> lock(shard.mu);
+            auto it = shard.table.find(key);
+            if (it == shard.table.end()) continue;
+            auto& list = it->second;
+            list.erase(std::remove_if(list.begin(), list.end(),
+                                      [&](const RemoteBlockLocation& e) {
+                                          return e.node_id == node_id;
+                                      }),
+                       list.end());
+            if (list.empty()) shard.table.erase(it);
+        }
         return Status::Ok();
     }
 
     StatusOr<std::vector<RemoteBlockLocation>> Lookup(const BlockKey& key) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        return LookupLocked(key, NowMs());
+        const std::uint64_t now = NowMs();
+        return LookupKey(key, now);
     }
 
     StatusOr<std::vector<std::vector<RemoteBlockLocation>>> BatchLookup(
         std::span<const BlockKey> keys) override {
-        std::lock_guard<std::mutex> lock(mu_);
         const std::uint64_t now = NowMs();
         std::vector<std::vector<RemoteBlockLocation>> res;
         res.reserve(keys.size());
         for (const auto& k : keys) {
-            res.push_back(LookupLocked(k, now));
+            res.push_back(LookupKey(k, now));
         }
         return res;
     }
 
 private:
-    std::vector<RemoteBlockLocation> LookupLocked(const BlockKey& key, std::uint64_t now) {
-        auto it = table_.find(key);
-        if (it == table_.end()) return {};
-        auto& list = it->second;
-        list.erase(std::remove_if(list.begin(), list.end(), [&](const RemoteBlockLocation& e) {
-                       return e.expire_ms <= now;
-                   }),
-                   list.end());
-        if (list.empty()) {
-            table_.erase(it);
-            return {};
-        }
-        return list;
+    struct Shard {
+        mutable std::shared_mutex mu;
+        std::unordered_map<BlockKey, std::vector<RemoteBlockLocation>, BlockKeyHash> table;
+    };
+
+    static constexpr std::size_t kNumShards = 64;
+
+    static std::size_t ShardFor(const BlockKey& key) noexcept {
+        return static_cast<std::size_t>(key.FastHash64()) % kNumShards;
     }
 
-    mutable std::mutex mu_;
-    std::unordered_map<BlockKey, std::vector<RemoteBlockLocation>, BlockKeyHash> table_;
+    std::vector<RemoteBlockLocation> LookupKey(const BlockKey& key, std::uint64_t now) {
+        auto& shard = shards_[ShardFor(key)];
+        std::shared_lock<std::shared_mutex> lock(shard.mu);
+        auto it = shard.table.find(key);
+        if (it == shard.table.end()) return {};
+        std::vector<RemoteBlockLocation> live;
+        live.reserve(it->second.size());
+        for (const auto& loc : it->second) {
+            if (loc.expire_ms > now) live.push_back(loc);
+        }
+        return live;
+    }
+
+    std::array<Shard, kNumShards> shards_;
 };
 
 }  // namespace
+
+std::string TransferTargetDescriptor::ToWireString() const {
+    std::ostringstream oss;
+    oss << "kvtarget1|" << node_id << "|" << endpoint << "|" << target_id << "|"
+        << remote_addr << "|" << rkey << "|" << capacity;
+    return oss.str();
+}
+
+StatusOr<TransferTargetDescriptor> TransferTargetDescriptor::FromWireString(std::string_view wire) {
+    std::vector<std::string> parts;
+    std::string cur;
+    for (char c : wire) {
+        if (c == '|') {
+            parts.push_back(std::move(cur));
+            cur.clear();
+        } else {
+            cur.push_back(c);
+        }
+    }
+    parts.push_back(std::move(cur));
+    if (parts.size() != 7 || parts[0] != "kvtarget1") {
+        return Status::InvalidArgument("malformed TransferTargetDescriptor wire token");
+    }
+    TransferTargetDescriptor d;
+    d.node_id = parts[1];
+    d.endpoint = parts[2];
+    try {
+        d.target_id = std::stoull(parts[3]);
+        d.remote_addr = std::stoull(parts[4]);
+        d.rkey = static_cast<std::uint32_t>(std::stoul(parts[5]));
+        d.capacity = std::stoull(parts[6]);
+    } catch (...) {
+        return Status::InvalidArgument("invalid numeric field in TransferTargetDescriptor");
+    }
+    if (d.endpoint.empty() || d.capacity == 0) {
+        return Status::InvalidArgument("incomplete TransferTargetDescriptor");
+    }
+    return d;
+}
 
 std::shared_ptr<IClusterDirectory> CreateInMemoryClusterDirectory() {
     return std::make_shared<InMemoryClusterDirectory>();

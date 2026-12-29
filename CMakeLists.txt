@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(kvcache VERSION 0.3.0 LANGUAGES C CXX)
+project(kvcache VERSION 0.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -37,6 +37,7 @@ set(KVCACHE_SOURCES
     src/distributed/directory_server.cpp
     src/distributed/http_cluster_directory.cpp
     src/distributed/p2p_transport.cpp
+    src/distributed/rdma_transport.cpp
     src/core/kvcache_engine.cpp
     src/core/client.cpp
 )
@@ -49,7 +50,7 @@ target_include_directories(kvcache
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(kvcache PUBLIC Threads::Threads)
+target_link_libraries(kvcache PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 
 if(KVCACHE_ENABLE_FSTORE)
     target_compile_definitions(kvcache PUBLIC KVCACHE_HAS_FSTORE=1)
@@ -117,6 +118,10 @@ if(KVCACHE_BUILD_TESTS)
     add_executable(kvcache_v3_test tests/kvcache_v3_iteration_test.cpp)
     target_link_libraries(kvcache_v3_test PRIVATE kvcache kvcache_c)
     add_test(NAME kvcache_v3_iteration_test COMMAND kvcache_v3_test)
+
+    add_executable(kvcache_v4_test tests/kvcache_v4_mooncake_parity_test.cpp)
+    target_link_libraries(kvcache_v4_test PRIVATE kvcache kvcache_c)
+    add_test(NAME kvcache_v4_mooncake_parity_test COMMAND kvcache_v4_test)
 endif()
 
 if(KVCACHE_BUILD_BENCHMARKS)

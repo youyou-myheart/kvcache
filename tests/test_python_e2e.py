@@ -2,6 +2,7 @@
 """End-to-end Python tests for libkvcache_c zero-copy, vLLM Connector, and SGLang HiCache."""
 
 import os
+import ctypes
 import socket
 import subprocess
 import sys
@@ -194,6 +195,111 @@ class TestKVCachePythonE2E(unittest.TestCase):
                 subprocess.run([sys.executable, "-B", str(onebox_py), "check", "--root", tmp], check=True)
             finally:
                 subprocess.run([sys.executable, "-B", str(onebox_py), "down", "--root", tmp], check=False)
+
+    def test_v4_paged_tensor_dataptr_and_pd_disaggregation(self):
+        """Verifies PyTorch-style `.data_ptr()` zero-copy paged Gather/Scatter and RDMA P/D Push."""
+
+        class MockTorchTensor:
+            """Mimics torch.Tensor.data_ptr() over a contiguous physical paged KV cache pool."""
+
+            def __init__(self, num_pages: int, page_bytes: int):
+                self.page_bytes = page_bytes
+                self._buf = (ctypes.c_uint8 * (num_pages * page_bytes))()
+
+            def data_ptr(self) -> int:
+                return ctypes.addressof(self._buf)
+
+            def write_page(self, page_id: int, data: bytes) -> None:
+                off = page_id * self.page_bytes
+                ctypes.memmove(self.data_ptr() + off, data, len(data))
+
+            def read_page(self, page_id: int) -> bytes:
+                off = page_id * self.page_bytes
+                return ctypes.string_at(self.data_ptr() + off, self.page_bytes)
+
+        lib_path = resolve_lib_path()
+        with open_client("memory=16MiB;node_id=py-rdma-prefill;transport=rdma", lib_path=lib_path) as prefill, \
+             open_client("memory=16MiB;node_id=py-rdma-decode;transport=rdma", lib_path=lib_path) as decode:
+            decode_ep = decode.p2p_endpoint()
+            self.assertTrue(len(decode_ep) > 0)
+
+            page_bytes = 1024
+            prefill_k = MockTorchTensor(16, page_bytes)
+            prefill_v = MockTorchTensor(16, page_bytes)
+            src_bids = [11, 4, 9, 2]
+            for i, bid in enumerate(src_bids):
+                prefill_k.write_page(bid, bytes([0x10 + i]) * page_bytes)
+                prefill_v.write_page(bid, bytes([0x90 + i]) * page_bytes)
+
+            vllm_prefill = VllmKVCacheConnector(prefill, "prod", "deepseek-v3", "bf16", block_size=4)
+            vllm_decode = VllmKVCacheConnector(decode, "prod", "deepseek-v3", "bf16", block_size=4)
+            tokens = list(range(16))  # 4 blocks
+
+            # 1. Local save & scatter via `.data_ptr()`
+            self.assertEqual(
+                vllm_prefill.save_kv_layer_from_paged_tensors(
+                    tokens, prefill_k, src_bids, page_bytes, v_cache=prefill_v
+                ),
+                4,
+            )
+            local_out_k = MockTorchTensor(16, page_bytes)
+            local_out_v = MockTorchTensor(16, page_bytes)
+            dst_bids = [0, 1, 2, 3]
+            self.assertEqual(
+                vllm_prefill.load_kv_layer_to_paged_tensors(
+                    tokens, local_out_k, dst_bids, page_bytes, v_cache=local_out_v
+                ),
+                4,
+            )
+            for i in range(4):
+                self.assertEqual(local_out_k.read_page(dst_bids[i]), prefill_k.read_page(src_bids[i]))
+                self.assertEqual(local_out_v.read_page(dst_bids[i]), prefill_v.read_page(src_bids[i]))
+
+            # 2. P/D Disaggregation: push paged tensors directly from Prefill pool -> Decode L1 -> Decode pool!
+            self.assertEqual(
+                vllm_prefill.disagg_push_kv_layer_from_paged_tensors(
+                    decode_ep, tokens, prefill_k, src_bids, page_bytes, v_cache=prefill_v
+                ),
+                4,
+            )
+            decode_k = MockTorchTensor(16, page_bytes)
+            decode_v = MockTorchTensor(16, page_bytes)
+            dec_bids = [7, 6, 5, 4]
+            self.assertEqual(
+                vllm_decode.load_kv_layer_to_paged_tensors(
+                    tokens, decode_k, dec_bids, page_bytes, v_cache=decode_v
+                ),
+                4,
+            )
+            for i in range(4):
+                self.assertEqual(decode_k.read_page(dec_bids[i]), prefill_k.read_page(src_bids[i]))
+                self.assertEqual(decode_v.read_page(dec_bids[i]), prefill_v.read_page(src_bids[i]))
+
+            # 3. Pre-registered one-sided target window streaming from Python
+            wire_tok, tid = decode.prepare_receive_target(2048)
+            commit_k = decode.compute_prefix_key("prod", "deepseek-v3", "bf16", [77, 88, 99, 100])
+            prefill.write_peer_target(wire_tok, 0, b"A" * 1024)
+            prefill.write_peer_target(wire_tok, 1024, b"B" * 1024, commit_key=commit_k)
+            got_streamed, tier = decode.get(commit_k)
+            self.assertEqual(tier, 1)
+            self.assertEqual(got_streamed, (b"A" * 1024) + (b"B" * 1024))
+            decode.release_receive_target(tid)
+
+            # 4. SGLang HiCache `.data_ptr()` Radix pool P/D push & scatter
+            sgl_p = SGLangHiCacheBackend(prefill, "sgl", "qwen2.5", "bf16")
+            sgl_d = SGLangHiCacheBackend(decode, "sgl", "qwen2.5", "bf16")
+            radix_keys = ["radix-n0", "radix-n1", "radix-n2", "radix-n3"]
+            self.assertEqual(
+                sgl_p.push_paged_to_decode_peer(decode_ep, radix_keys, prefill_k, src_bids, page_bytes),
+                4,
+            )
+            sgl_out = MockTorchTensor(16, page_bytes)
+            self.assertEqual(
+                sgl_d.get_into_paged_tensors(radix_keys, sgl_out, [3, 2, 1, 0], page_bytes),
+                4,
+            )
+            for i in range(4):
+                self.assertEqual(sgl_out.read_page(3 - i), prefill_k.read_page(src_bids[i]))
 
 
 if __name__ == "__main__":

@@ -226,6 +226,9 @@ struct KVCacheEngine::Impl {
     std::atomic<std::uint64_t> l3_writes{0};
     std::atomic<std::uint64_t> l3_batch_flushes{0};
     std::atomic<std::uint64_t> l3_coalesced_gets{0};
+    std::atomic<std::uint64_t> dir_batch_registrations{0};
+    std::atomic<std::uint64_t> p2p_pushes{0};
+    std::atomic<std::uint64_t> p2p_direct_target_writes{0};
     std::atomic<std::uint64_t> write_dropped{0};
     std::atomic<std::uint64_t> crc_mismatches{0};
     std::atomic<std::uint64_t> singleflight_dedup{0};
@@ -272,7 +275,10 @@ struct KVCacheEngine::Impl {
     Status Init() {
         live_load_factor.store(config.initial_load_factor, std::memory_order_relaxed);
         slab_pool = std::make_shared<internal::AlignedSlabPool>(
-            config.l1.max_bytes, config.l1.slab_alignment, config.l1.use_cuda_pinned);
+            config.l1.max_bytes,
+            config.l1.slab_alignment,
+            config.l1.use_cuda_pinned,
+            p2p ? p2p->MemoryRegistrar() : nullptr);
 
         neg_cache = std::make_unique<NegativeCache>(
             config.pipeline.negative_cache_capacity,
@@ -334,6 +340,32 @@ struct KVCacheEngine::Impl {
         l1 = std::make_unique<internal::MemoryTier>(config.l1, std::move(evict_cb));
 
         if (p2p) {
+            p2p->SetIncomingBlockHandler(
+                [this](const BlockKey& k, const void* data, std::size_t len) -> Status {
+                    if (!data || len == 0) return Status::InvalidArgument("empty pushed block");
+                    auto buf_or = slab_pool->Allocate(len);
+                    if (!buf_or.ok()) return buf_or.status();
+                    BufferHandle buf = std::move(buf_or).value();
+                    std::memcpy(buf.data(), data, len);
+                    neg_cache->Erase(k);
+                    l1->Put(k, buf);
+                    if (shm_l1) (void)shm_l1->Put(k, buf);
+                    RegisterLocalReplica(k, buf);
+                    return Status::Ok();
+                });
+
+            p2p->SetTargetCommitHandler(
+                [this](const BlockKey& k, BufferHandle preallocated_buf) -> Status {
+                    if (preallocated_buf.empty()) {
+                        return Status::InvalidArgument("empty committed target buffer");
+                    }
+                    neg_cache->Erase(k);
+                    l1->Put(k, preallocated_buf);
+                    if (shm_l1) (void)shm_l1->Put(k, preallocated_buf);
+                    RegisterLocalReplica(k, preallocated_buf);
+                    return Status::Ok();
+                });
+
             Status s = p2p->StartServer([this](const BlockKey& k) -> std::optional<BufferHandle> {
                 return l1->Get(k);
             });
@@ -374,16 +406,31 @@ struct KVCacheEngine::Impl {
         return out;
     }
 
-    void RegisterLocalReplica(const BlockKey& key, const BufferHandle& buffer) {
-        if (!cluster_dir || !p2p || buffer.empty()) return;
+    RemoteBlockLocation MakeLocalLocation(const BufferHandle& buffer) const {
         RemoteBlockLocation loc;
         loc.node_id = config.node_id;
-        loc.endpoint = p2p->ListenEndpoint();
+        loc.endpoint = p2p ? p2p->ListenEndpoint() : "";
         loc.tier = Tier::kL1Memory;
         loc.remote_addr = reinterpret_cast<std::uint64_t>(buffer.data());
         loc.rkey = buffer.backing() ? buffer.backing()->rdma_rkey : 0;
         loc.byte_length = buffer.size();
-        (void)cluster_dir->RegisterBlock(key, loc, config.cluster_lease_ttl_ms);
+        return loc;
+    }
+
+    void RegisterLocalReplica(const BlockKey& key, const BufferHandle& buffer) {
+        if (!cluster_dir || !p2p || buffer.empty()) return;
+        (void)cluster_dir->RegisterBlock(key, MakeLocalLocation(buffer), config.cluster_lease_ttl_ms);
+    }
+
+    void BatchRegisterLocalReplicas(const std::vector<BlockRegistration>& regs) {
+        if (!cluster_dir || !p2p || regs.empty()) return;
+        if (regs.size() == 1) {
+            (void)cluster_dir->RegisterBlock(regs[0].key, regs[0].loc, config.cluster_lease_ttl_ms);
+            return;
+        }
+        if (cluster_dir->BatchRegisterBlocks(regs, config.cluster_lease_ttl_ms).ok()) {
+            dir_batch_registrations.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     void WriteL2(const BlockKey& key, const BufferHandle& buf) {
@@ -999,12 +1046,20 @@ Status KVCacheEngine::BatchPut(std::span<const PutItem> items) {
 
     std::vector<PendingTask> tasks;
     tasks.reserve(items.size());
+    std::vector<BlockRegistration> regs;
+    if (impl_->cluster_dir && impl_->p2p) regs.reserve(items.size());
+
     for (const auto& item : items) {
         impl_->neg_cache->Erase(item.key);
         impl_->l1->Put(item.key, item.buffer, item.opts.priority);
         if (impl_->shm_l1) (void)impl_->shm_l1->Put(item.key, item.buffer);
-        impl_->RegisterLocalReplica(item.key, item.buffer);
+        if (impl_->cluster_dir && impl_->p2p) {
+            regs.push_back({item.key, impl_->MakeLocalLocation(item.buffer)});
+        }
         tasks.push_back({item.key, item.buffer, item.opts});
+    }
+    if (!regs.empty()) {
+        impl_->BatchRegisterLocalReplicas(regs);
     }
 
     if (impl_->config.write_policy == WritePolicy::kAsyncWriteBehind) {
@@ -1057,6 +1112,78 @@ void KVCacheEngine::SetLoadFactor(double load_factor) {
     }
 }
 
+std::string KVCacheEngine::P2PEndpoint() const {
+    return impl_->p2p ? impl_->p2p->ListenEndpoint() : "";
+}
+
+bool KVCacheEngine::SupportsRdma() const noexcept {
+    return impl_->p2p && impl_->p2p->SupportsRdma();
+}
+
+Status KVCacheEngine::PushToPeer(const std::string& peer_endpoint,
+                                 const BlockKey& key,
+                                 const BufferHandle& buffer) {
+    PushBlockItem item{key, buffer};
+    return BatchPushToPeer(peer_endpoint, {&item, 1});
+}
+
+Status KVCacheEngine::BatchPushToPeer(const std::string& peer_endpoint,
+                                      std::span<const PushBlockItem> items) {
+    if (!impl_->p2p) {
+        return Status::Unavailable("P2P/RDMA transport is not enabled on this KVCacheEngine");
+    }
+    if (items.empty()) return Status::Ok();
+    Status s = impl_->p2p->BatchPushRemote(peer_endpoint, items);
+    if (s.ok()) {
+        impl_->p2p_pushes.fetch_add(items.size(), std::memory_order_relaxed);
+    }
+    return s;
+}
+
+StatusOr<TransferTargetDescriptor> KVCacheEngine::PrepareReceiveTarget(std::size_t capacity_bytes) {
+    if (!impl_->p2p) {
+        return Status::Unavailable("P2P/RDMA transport is not enabled on this KVCacheEngine");
+    }
+    auto buf_or = impl_->slab_pool->Allocate(capacity_bytes);
+    if (!buf_or.ok()) return buf_or.status();
+    return impl_->p2p->ExportReceiveTarget(impl_->config.node_id, std::move(buf_or).value());
+}
+
+Status KVCacheEngine::ReleaseReceiveTarget(std::uint64_t target_id) {
+    if (!impl_->p2p) return Status::Ok();
+    return impl_->p2p->UnexportReceiveTarget(target_id);
+}
+
+Status KVCacheEngine::WriteToPeerTarget(const TransferTargetDescriptor& target,
+                                        std::size_t remote_offset,
+                                        const BufferHandle& slice,
+                                        const std::optional<BlockKey>& commit_key) {
+    if (!impl_->p2p) {
+        return Status::Unavailable("P2P/RDMA transport is not enabled on this KVCacheEngine");
+    }
+    if (slice.empty()) {
+        return Status::InvalidArgument("cannot write empty slice to peer target");
+    }
+    const BlockKey* ck = commit_key.has_value() ? &(*commit_key) : nullptr;
+    Status s = impl_->p2p->WriteRemoteTarget(target, remote_offset, slice.data(), slice.size(), ck);
+    if (s.ok()) {
+        impl_->p2p_direct_target_writes.fetch_add(1, std::memory_order_relaxed);
+    }
+    return s;
+}
+
+std::future<Status> KVCacheEngine::WriteToPeerTargetAsync(
+    TransferTargetDescriptor target,
+    std::size_t remote_offset,
+    BufferHandle slice,
+    std::optional<BlockKey> commit_key) {
+    return std::async(std::launch::async,
+                      [this, t = std::move(target), remote_offset,
+                       buf = std::move(slice), ck = std::move(commit_key)]() {
+                          return WriteToPeerTarget(t, remote_offset, buf, ck);
+                      });
+}
+
 void KVCacheEngine::EvictL1(const BlockKey& key) {
     impl_->l1->Remove(key);
     if (impl_->cluster_dir) {
@@ -1097,6 +1224,10 @@ EngineStats KVCacheEngine::Stats() const {
     s.l3_writes = impl_->l3_writes.load(std::memory_order_relaxed);
     s.l3_batch_flushes = impl_->l3_batch_flushes.load(std::memory_order_relaxed);
     s.l3_coalesced_gets = impl_->l3_coalesced_gets.load(std::memory_order_relaxed);
+    s.dir_batch_registrations = impl_->dir_batch_registrations.load(std::memory_order_relaxed);
+    s.p2p_pushes = impl_->p2p_pushes.load(std::memory_order_relaxed);
+    s.p2p_direct_target_writes = impl_->p2p_direct_target_writes.load(std::memory_order_relaxed);
+    s.rdma_registered_slabs = impl_->slab_pool ? impl_->slab_pool->RegisteredRdmaSlabCount() : 0;
     s.write_dropped = impl_->write_dropped.load(std::memory_order_relaxed);
     s.crc_mismatches = impl_->crc_mismatches.load(std::memory_order_relaxed);
     s.singleflight_dedup = impl_->singleflight_dedup.load(std::memory_order_relaxed);

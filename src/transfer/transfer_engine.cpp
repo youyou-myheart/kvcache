@@ -1,4 +1,5 @@
 #include "kvcache/transfer.hpp"
+#include "kvcache/kvcache.hpp"
 
 #include <cstring>
 
@@ -157,6 +158,149 @@ TransferStats PagedTransferEngine::Stats() const noexcept {
     s.scatter_ops = scatter_ops_.load(std::memory_order_relaxed);
     s.bytes_transferred = bytes_transferred_.load(std::memory_order_relaxed);
     return s;
+}
+
+Status PagedTransferEngine::SavePagedBlocks(
+    KVCacheEngine& engine,
+    std::span<const BlockKey> keys,
+    const void* k_base_ptr,
+    const void* v_base_ptr,
+    std::span<const std::int32_t> block_ids,
+    std::size_t page_stride_bytes,
+    std::size_t page_copy_bytes) {
+    if (keys.empty()) return Status::Ok();
+    if (keys.size() != block_ids.size()) {
+        return Status::InvalidArgument("SavePagedBlocks keys.size() != block_ids.size()");
+    }
+    if (!k_base_ptr || page_copy_bytes == 0 || page_stride_bytes < page_copy_bytes) {
+        return Status::InvalidArgument("invalid paged tensor pointer or stride in SavePagedBlocks");
+    }
+
+    const std::size_t per_block_bytes =
+        (v_base_ptr != nullptr) ? (2 * page_copy_bytes) : page_copy_bytes;
+    std::vector<PutItem> items;
+    items.reserve(keys.size());
+
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (block_ids[i] < 0) {
+            return Status::InvalidArgument("negative physical block_id in SavePagedBlocks");
+        }
+        auto buf_or = engine.AllocateBuffer(per_block_bytes);
+        if (!buf_or.ok()) return buf_or.status();
+        BufferHandle buf = std::move(buf_or).value();
+
+        const std::size_t page_off = static_cast<std::size_t>(block_ids[i]) * page_stride_bytes;
+        std::array<PageSlice, 2> slices;
+        std::size_t num_slices = 1;
+        slices[0] = PageSlice{const_cast<void*>(k_base_ptr), page_off, page_copy_bytes};
+        if (v_base_ptr != nullptr) {
+            slices[1] = PageSlice{const_cast<void*>(v_base_ptr), page_off, page_copy_bytes};
+            num_slices = 2;
+        }
+        Status gs = GatherToBuffer({slices.data(), num_slices}, buf);
+        if (!gs.ok()) return gs;
+        items.push_back(PutItem{keys[i], std::move(buf), {}});
+    }
+
+    Status sync_st = Synchronize();
+    if (!sync_st.ok()) return sync_st;
+    return engine.BatchPut(items);
+}
+
+StatusOr<std::size_t> PagedTransferEngine::LoadPagedBlocks(
+    KVCacheEngine& engine,
+    std::span<const BlockKey> keys,
+    void* k_base_ptr,
+    void* v_base_ptr,
+    std::span<const std::int32_t> block_ids,
+    std::size_t page_stride_bytes,
+    std::size_t page_copy_bytes) {
+    if (keys.empty()) return std::size_t{0};
+    if (keys.size() != block_ids.size()) {
+        return Status::InvalidArgument("LoadPagedBlocks keys.size() != block_ids.size()");
+    }
+    if (!k_base_ptr || page_copy_bytes == 0 || page_stride_bytes < page_copy_bytes) {
+        return Status::InvalidArgument("invalid paged tensor pointer or stride in LoadPagedBlocks");
+    }
+
+    const std::size_t per_block_bytes =
+        (v_base_ptr != nullptr) ? (2 * page_copy_bytes) : page_copy_bytes;
+    auto results = engine.BatchGet(keys);
+
+    std::size_t loaded = 0;
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        if (!results[i].status.ok() || results[i].buffer.size() < per_block_bytes) {
+            break;  // Preserve contiguous prefix semantics
+        }
+        if (block_ids[i] < 0) {
+            return Status::InvalidArgument("negative physical block_id in LoadPagedBlocks");
+        }
+        const std::size_t page_off = static_cast<std::size_t>(block_ids[i]) * page_stride_bytes;
+        std::array<PageSlice, 2> slices;
+        std::size_t num_slices = 1;
+        slices[0] = PageSlice{k_base_ptr, page_off, page_copy_bytes};
+        if (v_base_ptr != nullptr) {
+            slices[1] = PageSlice{v_base_ptr, page_off, page_copy_bytes};
+            num_slices = 2;
+        }
+        Status ss = ScatterFromBuffer(results[i].buffer, {slices.data(), num_slices});
+        if (!ss.ok()) return ss;
+        ++loaded;
+    }
+
+    if (loaded > 0) {
+        Status sync_st = Synchronize();
+        if (!sync_st.ok()) return sync_st;
+    }
+    return loaded;
+}
+
+Status PagedTransferEngine::PushPagedBlocksToPeer(
+    KVCacheEngine& engine,
+    const std::string& peer_endpoint,
+    std::span<const BlockKey> keys,
+    const void* k_base_ptr,
+    const void* v_base_ptr,
+    std::span<const std::int32_t> block_ids,
+    std::size_t page_stride_bytes,
+    std::size_t page_copy_bytes) {
+    if (keys.empty()) return Status::Ok();
+    if (keys.size() != block_ids.size()) {
+        return Status::InvalidArgument("PushPagedBlocksToPeer keys.size() != block_ids.size()");
+    }
+    if (!k_base_ptr || page_copy_bytes == 0 || page_stride_bytes < page_copy_bytes) {
+        return Status::InvalidArgument("invalid paged tensor pointer in PushPagedBlocksToPeer");
+    }
+
+    const std::size_t per_block_bytes =
+        (v_base_ptr != nullptr) ? (2 * page_copy_bytes) : page_copy_bytes;
+    std::vector<PushBlockItem> items;
+    items.reserve(keys.size());
+
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (block_ids[i] < 0) {
+            return Status::InvalidArgument("negative physical block_id in PushPagedBlocksToPeer");
+        }
+        auto buf_or = engine.AllocateBuffer(per_block_bytes);
+        if (!buf_or.ok()) return buf_or.status();
+        BufferHandle buf = std::move(buf_or).value();
+
+        const std::size_t page_off = static_cast<std::size_t>(block_ids[i]) * page_stride_bytes;
+        std::array<PageSlice, 2> slices;
+        std::size_t num_slices = 1;
+        slices[0] = PageSlice{const_cast<void*>(k_base_ptr), page_off, page_copy_bytes};
+        if (v_base_ptr != nullptr) {
+            slices[1] = PageSlice{const_cast<void*>(v_base_ptr), page_off, page_copy_bytes};
+            num_slices = 2;
+        }
+        Status gs = GatherToBuffer({slices.data(), num_slices}, buf);
+        if (!gs.ok()) return gs;
+        items.push_back(PushBlockItem{keys[i], std::move(buf)});
+    }
+
+    Status sync_st = Synchronize();
+    if (!sync_st.ok()) return sync_st;
+    return engine.BatchPushToPeer(peer_endpoint, items);
 }
 
 }  // namespace kvcache

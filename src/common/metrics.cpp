@@ -67,6 +67,16 @@ std::string ExportPrometheusMetrics(
         << "kvcache_l3_batches_total{instance=\"" << instance << "\",op=\"batch_flush\"} " << s.l3_batch_flushes << "\n"
         << "kvcache_l3_batches_total{instance=\"" << instance << "\",op=\"coalesced_get\"} " << s.l3_coalesced_gets << "\n";
 
+    out << "# HELP kvcache_pd_transfers_total Prefill-Decode disaggregation pushes, one-sided target writes, and directory batches.\n"
+        << "# TYPE kvcache_pd_transfers_total counter\n"
+        << "kvcache_pd_transfers_total{instance=\"" << instance << "\",op=\"p2p_push\"} " << s.p2p_pushes << "\n"
+        << "kvcache_pd_transfers_total{instance=\"" << instance << "\",op=\"direct_target_write\"} " << s.p2p_direct_target_writes << "\n"
+        << "kvcache_pd_transfers_total{instance=\"" << instance << "\",op=\"dir_batch_register\"} " << s.dir_batch_registrations << "\n";
+
+    out << "# HELP kvcache_rdma_registered_slabs Slab memory regions currently registered with RDMA PD.\n"
+        << "# TYPE kvcache_rdma_registered_slabs gauge\n"
+        << "kvcache_rdma_registered_slabs{instance=\"" << instance << "\"} " << s.rdma_registered_slabs << "\n";
+
     out << "# HELP kvcache_evictions_total Evictions and segment reclaims.\n"
         << "# TYPE kvcache_evictions_total counter\n"
         << "kvcache_evictions_total{instance=\"" << instance << "\",kind=\"l1_evict\"} " << s.l1_evictions << "\n"

@@ -82,6 +82,30 @@ public:
     void ResizeL1(std::size_t new_max_bytes);
     void SetLoadFactor(double load_factor);
 
+    // --- Prefill-Decode (P/D) Disaggregation Direct Push & One-Sided Target Streaming ---
+    std::string P2PEndpoint() const;
+    bool SupportsRdma() const noexcept;
+
+    Status PushToPeer(const std::string& peer_endpoint,
+                      const BlockKey& key,
+                      const BufferHandle& buffer);
+    Status BatchPushToPeer(const std::string& peer_endpoint,
+                           std::span<const PushBlockItem> items);
+
+    StatusOr<TransferTargetDescriptor> PrepareReceiveTarget(std::size_t capacity_bytes);
+    Status ReleaseReceiveTarget(std::uint64_t target_id);
+
+    Status WriteToPeerTarget(const TransferTargetDescriptor& target,
+                             std::size_t remote_offset,
+                             const BufferHandle& slice,
+                             const std::optional<BlockKey>& commit_key = std::nullopt);
+
+    std::future<Status> WriteToPeerTargetAsync(
+        TransferTargetDescriptor target,
+        std::size_t remote_offset,
+        BufferHandle slice,
+        std::optional<BlockKey> commit_key = std::nullopt);
+
     // Removes a block from L1 (useful for testing L2/L3/P2P fallback or explicit invalidation).
     void EvictL1(const BlockKey& key);
     void ClearL1();

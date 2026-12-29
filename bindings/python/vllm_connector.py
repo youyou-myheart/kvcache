@@ -1,14 +1,12 @@
-"""vLLM V1 KVConnector adapter backed by libkvcache (L1 DRAM + L2 NVMe + L3 FStore/S3).
+"""vLLM V1 KVConnector adapter backed by libkvcache (L1 DRAM + L2 NVMe + L3 FStore/S3 + RDMA/P2P).
 
-Implements the vLLM V1 KVConnector lifecycle:
-  - get_num_new_matched_tokens(token_ids, num_computed_tokens)
-  - start_load_kv(request_id, token_ids, kv_buffers)
-  - wait_for_layer_load(request_id, layer_idx)
-  - save_kv_layer(request_id, token_ids, layer_idx, kv_bytes)
-  - wait_for_save()
+Supports both:
+  1. Hierarchical Prefix Cache Pooling (zero-copy `torch.Tensor.data_ptr()` paged Gather/Scatter)
+  2. Prefill-Decode (P/D) Disaggregation Direct Layer Push & Pre-Registered One-Sided Target Streaming
 """
+from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from kvcache_py import KVCacheClient, ZeroCopyBuffer
 
 
@@ -86,6 +84,81 @@ class VllmKVCacheConnector:
                 self.client.put_buffer(k, zbuf)
                 saved += 1
         return saved
+
+    # --- Direct PyTorch Tensor data_ptr() PagedAttention Gather / Scatter ---
+    def save_kv_layer_from_paged_tensors(
+        self,
+        token_ids: List[int],
+        k_cache: Any,
+        block_ids: List[int],
+        page_stride_bytes: int,
+        page_copy_bytes: int = 0,
+        v_cache: Any = None,
+        layer_group_id: int = 0xFFFF,
+    ) -> int:
+        keys = self._build_block_keys(token_ids, layer_group_id=layer_group_id)
+        n = min(len(keys), len(block_ids))
+        if n == 0:
+            return 0
+        self.client.save_paged_tensors(
+            keys[:n],
+            k_cache,
+            block_ids[:n],
+            page_stride_bytes=page_stride_bytes,
+            page_copy_bytes=page_copy_bytes,
+            v_tensor_or_ptr=v_cache,
+        )
+        return n
+
+    def load_kv_layer_to_paged_tensors(
+        self,
+        token_ids: List[int],
+        k_cache: Any,
+        block_ids: List[int],
+        page_stride_bytes: int,
+        page_copy_bytes: int = 0,
+        v_cache: Any = None,
+        layer_group_id: int = 0xFFFF,
+    ) -> int:
+        keys = self._build_block_keys(token_ids, layer_group_id=layer_group_id)
+        n = min(len(keys), len(block_ids))
+        if n == 0:
+            return 0
+        return self.client.load_paged_tensors(
+            keys[:n],
+            k_cache,
+            block_ids[:n],
+            page_stride_bytes=page_stride_bytes,
+            page_copy_bytes=page_copy_bytes,
+            v_tensor_or_ptr=v_cache,
+        )
+
+    # --- Prefill-Decode (P/D) Disaggregation Direct Layer Push ---
+    def disagg_push_kv_layer_from_paged_tensors(
+        self,
+        decode_endpoint: str,
+        token_ids: List[int],
+        k_cache: Any,
+        block_ids: List[int],
+        page_stride_bytes: int,
+        page_copy_bytes: int = 0,
+        v_cache: Any = None,
+        layer_group_id: int = 0xFFFF,
+    ) -> int:
+        keys = self._build_block_keys(token_ids, layer_group_id=layer_group_id)
+        n = min(len(keys), len(block_ids))
+        if n == 0:
+            return 0
+        self.client.push_paged_tensors(
+            decode_endpoint,
+            keys[:n],
+            k_cache,
+            block_ids[:n],
+            page_stride_bytes=page_stride_bytes,
+            page_copy_bytes=page_copy_bytes,
+            v_tensor_or_ptr=v_cache,
+        )
+        return n
 
     def wait_for_save(self, timeout_ms: int = 5000) -> None:
         self.client.flush(timeout_ms)

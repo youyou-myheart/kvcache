@@ -11,6 +11,8 @@
 
 namespace kvcache {
 
+class KVCacheEngine;
+
 // Describes a non-contiguous PagedAttention KV page table slot in GPU HBM or Host RAM.
 struct PageSlice {
     void* base_ptr = nullptr;     // Pointer to KV page buffer (device or host)
@@ -49,6 +51,35 @@ public:
 
     // Synchronizes any pending async CUDA stream operations.
     Status Synchronize();
+
+    // --- Direct Tensor data_ptr() Paged KV Cache Gather / Scatter / P/D Push ---
+    // Operates directly on vLLM / SGLang PagedAttention base pointers (`k_base_ptr` and
+    // optional `v_base_ptr` for split-KV layouts, or `v_base_ptr == nullptr` for MLA /
+    // unified block-major layouts) indexed by `block_ids`, eliminating Python bytes copies!
+    Status SavePagedBlocks(KVCacheEngine& engine,
+                           std::span<const BlockKey> keys,
+                           const void* k_base_ptr,
+                           const void* v_base_ptr,
+                           std::span<const std::int32_t> block_ids,
+                           std::size_t page_stride_bytes,
+                           std::size_t page_copy_bytes);
+
+    StatusOr<std::size_t> LoadPagedBlocks(KVCacheEngine& engine,
+                                          std::span<const BlockKey> keys,
+                                          void* k_base_ptr,
+                                          void* v_base_ptr,
+                                          std::span<const std::int32_t> block_ids,
+                                          std::size_t page_stride_bytes,
+                                          std::size_t page_copy_bytes);
+
+    Status PushPagedBlocksToPeer(KVCacheEngine& engine,
+                                 const std::string& peer_endpoint,
+                                 std::span<const BlockKey> keys,
+                                 const void* k_base_ptr,
+                                 const void* v_base_ptr,
+                                 std::span<const std::int32_t> block_ids,
+                                 std::size_t page_stride_bytes,
+                                 std::size_t page_copy_bytes);
 
     TransferStats Stats() const noexcept;
 

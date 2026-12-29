@@ -19,22 +19,34 @@
 namespace kvcache {
 namespace {
 
-constexpr std::uint32_t kP2PMagicV2 = 0x4B565033u;  // "KVP3"
+constexpr std::uint32_t kP2PMagicV4 = 0x4B565034u;  // "KVP4"
 constexpr std::size_t kMultiStreamThreshold = 512 * 1024;  // >= 512 KiB uses parallel streams
 constexpr std::size_t kParallelStreams = 4;
 
+enum class P2POp : std::uint8_t {
+    kGetFull = 1,
+    kGetRange = 2,
+    kPushBlock = 3,
+    kWriteTarget = 4,
+};
+
 #pragma pack(push, 1)
 struct P2PRequestWire {
-    std::uint32_t magic = kP2PMagicV2;
-    std::uint8_t op = 1;  // 1 = GET_FULL, 2 = GET_RANGE
+    std::uint32_t magic = kP2PMagicV4;
+    std::uint8_t op = 1;
+    std::uint8_t flags = 0;  // bit 0: has_commit_key for kWriteTarget
+    std::uint16_t reserved = 0;
     std::uint8_t key[32]{};
+    std::uint64_t target_id = 0;
+    std::uint64_t remote_addr = 0;
+    std::uint32_t rkey = 0;
     std::uint64_t range_offset = 0;
     std::uint64_t range_length = 0;
 };
 
 struct P2PResponseWire {
-    std::uint32_t magic = kP2PMagicV2;
-    std::uint8_t status = 0;       // 0 = OK, 1 = NOT_FOUND, 2 = BAD_RANGE
+    std::uint32_t magic = kP2PMagicV4;
+    std::uint8_t status = 0;       // 0 = OK, 1 = NOT_FOUND, 2 = BAD_RANGE, 3 = ACCESS_DENIED, 4 = ERR
     std::uint64_t total_len = 0;   // Full block length
     std::uint64_t slice_len = 0;   // Payload bytes following this header
 };
@@ -56,6 +68,7 @@ void TuneSocket(int fd) {
 }
 
 bool SendExact(int fd, const void* buf, std::size_t len) {
+    if (len == 0) return true;
     const auto* p = static_cast<const std::uint8_t*>(buf);
     std::size_t done = 0;
     int flags = 0;
@@ -71,12 +84,24 @@ bool SendExact(int fd, const void* buf, std::size_t len) {
 }
 
 bool RecvExact(int fd, void* buf, std::size_t len) {
+    if (len == 0) return true;
     auto* p = static_cast<std::uint8_t*>(buf);
     std::size_t done = 0;
     while (done < len) {
         const ssize_t n = ::recv(fd, p + done, len - done, 0);
         if (n <= 0) return false;
         done += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+bool DrainDiscard(int fd, std::size_t len) {
+    std::uint8_t scratch[4096];
+    std::size_t rem = len;
+    while (rem > 0) {
+        const std::size_t chunk = std::min<std::size_t>(rem, sizeof(scratch));
+        if (!RecvExact(fd, scratch, chunk)) return false;
+        rem -= chunk;
     }
     return true;
 }
@@ -89,7 +114,8 @@ bool ParseHostPort(const std::string& ep, std::string* host, std::uint16_t* port
     return !host->empty() && *port > 0;
 }
 
-// Persistent connection pool + multi-stream striped P2P Transfer Engine.
+// Persistent connection pool + multi-stream striped P2P Transfer Engine with
+// Prefill-Decode (P/D) Direct Push & Zero-Allocation Target Streaming.
 class TcpP2PTransport final : public IP2PTransport {
 public:
     TcpP2PTransport(std::string bind_host, std::uint16_t bind_port)
@@ -135,12 +161,14 @@ public:
         return bind_host_ + ":" + std::to_string(actual_port_);
     }
 
-    bool SupportsRdma() const noexcept override {
-#if defined(KVCACHE_HAS_RDMA)
-        return true;
-#else
-        return false;
-#endif
+    bool SupportsRdma() const noexcept override { return false; }
+
+    void SetIncomingBlockHandler(IncomingBlockHandler handler) override {
+        incoming_handler_ = std::move(handler);
+    }
+
+    void SetTargetCommitHandler(TargetCommitHandler handler) override {
+        commit_handler_ = std::move(handler);
     }
 
     Status StartServer(LocalBlockProvider provider) override {
@@ -180,7 +208,6 @@ public:
                        const BlockKey& key,
                        BufferHandle dst,
                        std::size_t* out_len) override {
-        // Multi-stream striped parallel fetch when known block size >= 512 KiB!
         if (loc.byte_length >= kMultiStreamThreshold && dst.size() >= loc.byte_length) {
             Status s = FetchMultiStream(loc.endpoint, key, loc.byte_length, dst);
             if (s.ok()) {
@@ -191,7 +218,156 @@ public:
         return FetchSingleStream(loc.endpoint, key, 0, 0, dst, out_len);
     }
 
+    Status PushRemote(const std::string& peer_endpoint,
+                      const BlockKey& key,
+                      const BufferHandle& src) override {
+        PushBlockItem item{key, src};
+        return BatchPushRemote(peer_endpoint, {&item, 1});
+    }
+
+    // Pipelined single-connection batch push for Prefill-Decode disaggregation!
+    Status BatchPushRemote(const std::string& peer_endpoint,
+                           std::span<const PushBlockItem> items) override {
+        if (items.empty()) return Status::Ok();
+        for (const auto& it : items) {
+            if (it.buffer.empty()) return Status::InvalidArgument("cannot push empty buffer");
+        }
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            bool reused = false;
+            int fd = AcquirePooledConn(peer_endpoint, &reused);
+            if (fd < 0) {
+                return Status::Unavailable("failed connecting to peer P2P endpoint: " + peer_endpoint);
+            }
+
+            bool io_failed = false;
+            Status remote_err = Status::Ok();
+            for (const auto& it : items) {
+                P2PRequestWire req{};
+                req.magic = kP2PMagicV4;
+                req.op = static_cast<std::uint8_t>(P2POp::kPushBlock);
+                std::memcpy(req.key, it.key.bytes.data(), 32);
+                req.range_length = it.buffer.size();
+
+                if (!SendExact(fd, &req, sizeof(req)) ||
+                    !SendExact(fd, it.buffer.data(), it.buffer.size())) {
+                    io_failed = true;
+                    break;
+                }
+
+                P2PResponseWire resp{};
+                if (!RecvExact(fd, &resp, sizeof(resp)) || resp.magic != kP2PMagicV4) {
+                    io_failed = true;
+                    break;
+                }
+                if (resp.status != 0) {
+                    remote_err = Status::IoError("peer rejected pushed KV block");
+                    break;
+                }
+            }
+
+            if (io_failed) {
+                ::close(fd);
+                if (reused && attempt == 0) continue;
+                return Status::IoError("P2P push stream failed to " + peer_endpoint);
+            }
+            ReleasePooledConn(peer_endpoint, fd);
+            return remote_err;
+        }
+        return Status::IoError("P2P push failed after reconnect");
+    }
+
+    StatusOr<TransferTargetDescriptor> ExportReceiveTarget(
+        const std::string& node_id, BufferHandle target_buf) override {
+        if (target_buf.empty()) {
+            return Status::InvalidArgument("cannot export empty receive target buffer");
+        }
+        const std::uint64_t tid = next_target_id_.fetch_add(1, std::memory_order_relaxed);
+        const std::uint32_t token_rkey =
+            static_cast<std::uint32_t>((tid * 2654435761ULL) ^ 0xA5A55A5AU) | 1U;
+
+        TransferTargetDescriptor desc;
+        desc.node_id = node_id;
+        desc.endpoint = ListenEndpoint();
+        desc.target_id = tid;
+        desc.remote_addr = reinterpret_cast<std::uint64_t>(target_buf.data());
+        desc.rkey = token_rkey;
+        desc.capacity = target_buf.size();
+
+        {
+            std::lock_guard<std::mutex> lk(targets_mu_);
+            exported_targets_[tid] = ExportedTarget{std::move(target_buf), desc};
+        }
+        return desc;
+    }
+
+    Status UnexportReceiveTarget(std::uint64_t target_id) override {
+        std::lock_guard<std::mutex> lk(targets_mu_);
+        exported_targets_.erase(target_id);
+        return Status::Ok();
+    }
+
+    Status WriteRemoteTarget(const TransferTargetDescriptor& target,
+                             std::size_t remote_offset,
+                             const void* src_data,
+                             std::size_t len,
+                             const BlockKey* commit_key) override {
+        if (!src_data && len > 0) {
+            return Status::InvalidArgument("null src_data in WriteRemoteTarget");
+        }
+        if (remote_offset + len > target.capacity) {
+            return Status::InvalidArgument("WriteRemoteTarget exceeds exported target capacity");
+        }
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            bool reused = false;
+            int fd = AcquirePooledConn(target.endpoint, &reused);
+            if (fd < 0) {
+                return Status::Unavailable("failed connecting to target endpoint: " + target.endpoint);
+            }
+
+            P2PRequestWire req{};
+            req.magic = kP2PMagicV4;
+            req.op = static_cast<std::uint8_t>(P2POp::kWriteTarget);
+            req.flags = (commit_key != nullptr) ? 1 : 0;
+            if (commit_key) std::memcpy(req.key, commit_key->bytes.data(), 32);
+            req.target_id = target.target_id;
+            req.remote_addr = target.remote_addr;
+            req.rkey = target.rkey;
+            req.range_offset = remote_offset;
+            req.range_length = len;
+
+            if (!SendExact(fd, &req, sizeof(req)) || !SendExact(fd, src_data, len)) {
+                ::close(fd);
+                if (reused && attempt == 0) continue;
+                return Status::IoError("failed sending WriteRemoteTarget payload");
+            }
+
+            P2PResponseWire resp{};
+            if (!RecvExact(fd, &resp, sizeof(resp)) || resp.magic != kP2PMagicV4) {
+                ::close(fd);
+                if (reused && attempt == 0) continue;
+                return Status::IoError("malformed WriteRemoteTarget response");
+            }
+            ReleasePooledConn(target.endpoint, fd);
+            if (resp.status == 3) {
+                return Status::InvalidArgument("remote target rkey/address access denied");
+            }
+            if (resp.status != 0) {
+                return Status::IoError("WriteRemoteTarget failed with status " +
+                                       std::to_string(resp.status));
+            }
+            return Status::Ok();
+        }
+        return Status::IoError("WriteRemoteTarget failed after reconnect");
+    }
+
 private:
+    struct ExportedTarget {
+        BufferHandle buffer;
+        TransferTargetDescriptor desc;
+    };
+
     int AcquirePooledConn(const std::string& endpoint, bool* is_reused) {
         {
             std::lock_guard<std::mutex> lk(pool_mu_);
@@ -249,7 +425,6 @@ private:
                              std::uint64_t range_len,
                              BufferHandle dst,
                              std::size_t* out_total_len) {
-        // Retry once if a pooled keep-alive connection was closed by peer.
         for (int attempt = 0; attempt < 2; ++attempt) {
             bool reused = false;
             int fd = AcquirePooledConn(endpoint, &reused);
@@ -258,8 +433,8 @@ private:
             }
 
             P2PRequestWire req{};
-            req.magic = kP2PMagicV2;
-            req.op = (range_len > 0) ? 2 : 1;
+            req.magic = kP2PMagicV4;
+            req.op = static_cast<std::uint8_t>((range_len > 0) ? P2POp::kGetRange : P2POp::kGetFull);
             std::memcpy(req.key, key.bytes.data(), 32);
             req.range_offset = range_off;
             req.range_length = range_len;
@@ -271,7 +446,7 @@ private:
             }
 
             P2PResponseWire resp{};
-            if (!RecvExact(fd, &resp, sizeof(resp)) || resp.magic != kP2PMagicV2) {
+            if (!RecvExact(fd, &resp, sizeof(resp)) || resp.magic != kP2PMagicV4) {
                 ::close(fd);
                 if (reused && attempt == 0) continue;
                 return Status::IoError("malformed P2P response header");
@@ -353,14 +528,67 @@ private:
             if (pr < 0) break;
 
             P2PRequestWire req{};
-            if (!RecvExact(client_fd, &req, sizeof(req)) || req.magic != kP2PMagicV2) {
+            if (!RecvExact(client_fd, &req, sizeof(req)) || req.magic != kP2PMagicV4) {
                 break;
             }
             BlockKey key;
             std::memcpy(key.bytes.data(), req.key, 32);
 
             P2PResponseWire resp{};
-            resp.magic = kP2PMagicV2;
+            resp.magic = kP2PMagicV4;
+            const auto op = static_cast<P2POp>(req.op);
+
+            if (op == P2POp::kPushBlock) {
+                const std::size_t payload_len = static_cast<std::size_t>(req.range_length);
+                std::vector<std::uint8_t> tmp(payload_len);
+                if (!RecvExact(client_fd, tmp.data(), payload_len)) break;
+                Status st = incoming_handler_
+                                ? incoming_handler_(key, tmp.data(), payload_len)
+                                : Status::NotSupported("no incoming block handler");
+                resp.status = st.ok() ? 0 : 4;
+                resp.total_len = payload_len;
+                if (!SendExact(client_fd, &resp, sizeof(resp))) break;
+                continue;
+            }
+
+            if (op == P2POp::kWriteTarget) {
+                const std::size_t payload_len = static_cast<std::size_t>(req.range_length);
+                BufferHandle target_buf;
+                bool access_ok = false;
+                {
+                    std::lock_guard<std::mutex> lk(targets_mu_);
+                    auto it = exported_targets_.find(req.target_id);
+                    if (it != exported_targets_.end() &&
+                        it->second.desc.rkey == req.rkey &&
+                        it->second.desc.remote_addr == req.remote_addr &&
+                        req.range_offset + payload_len <= it->second.desc.capacity) {
+                        target_buf = it->second.buffer;
+                        access_ok = true;
+                    }
+                }
+                if (!access_ok) {
+                    if (!DrainDiscard(client_fd, payload_len)) break;
+                    resp.status = 3;
+                    if (!SendExact(client_fd, &resp, sizeof(resp))) break;
+                    continue;
+                }
+                // Zero-allocation direct socket->target slab recv!
+                if (!RecvExact(client_fd,
+                               target_buf.data() + static_cast<std::size_t>(req.range_offset),
+                               payload_len)) {
+                    break;
+                }
+                if ((req.flags & 1U) != 0 && commit_handler_) {
+                    Status cst = commit_handler_(key, target_buf);
+                    resp.status = cst.ok() ? 0 : 4;
+                } else {
+                    resp.status = 0;
+                }
+                resp.total_len = target_buf.size();
+                if (!SendExact(client_fd, &resp, sizeof(resp))) break;
+                continue;
+            }
+
             auto buf_opt = provider_ ? provider_(key) : std::nullopt;
             if (!buf_opt.has_value() || buf_opt->empty()) {
                 resp.status = 1;
@@ -371,7 +599,7 @@ private:
             const std::size_t total = buf_opt->size();
             std::size_t off = 0;
             std::size_t len = total;
-            if (req.op == 2) {
+            if (op == P2POp::kGetRange) {
                 if (req.range_offset > total || req.range_length > total - req.range_offset) {
                     resp.status = 2;
                     if (!SendExact(client_fd, &resp, sizeof(resp))) break;
@@ -405,7 +633,13 @@ private:
     std::atomic<int> listen_fd_{-1};
     std::atomic<bool> running_{false};
     LocalBlockProvider provider_;
+    IncomingBlockHandler incoming_handler_;
+    TargetCommitHandler commit_handler_;
     std::thread accept_thread_;
+
+    std::mutex targets_mu_;
+    std::atomic<std::uint64_t> next_target_id_{1};
+    std::unordered_map<std::uint64_t, ExportedTarget> exported_targets_;
 
     std::mutex srv_mu_;
     std::vector<int> active_client_fds_;

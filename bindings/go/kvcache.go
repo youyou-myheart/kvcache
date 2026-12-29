@@ -124,6 +124,28 @@ func (c *Client) ExportPrometheus() string {
 	return string(buf[:int(n)])
 }
 
+func (c *Client) P2PEndpoint() string {
+	buf := make([]byte, 256)
+	n := C.kvcache_c_p2p_endpoint(c.eng, (*C.char)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))
+	return string(buf[:int(n)])
+}
+
+func (c *Client) PushToPeer(peerEndpoint string, key string, payload []byte) error {
+	if len(payload) == 0 {
+		return errors.New("kvcache: empty payload")
+	}
+	cPeer := C.CString(peerEndpoint)
+	defer C.free(unsafe.Pointer(cPeer))
+	cKey := C.CString(key)
+	defer C.free(unsafe.Pointer(cKey))
+
+	rc := C.kvcache_c_push_str_to_peer(c.eng, cPeer, cKey, unsafe.Pointer(&payload[0]), C.size_t(len(payload)))
+	if rc != 0 {
+		return fmt.Errorf("kvcache_c_push_str_to_peer failed with status %d", int(rc))
+	}
+	return nil
+}
+
 func (c *Client) Stats() Stats {
 	var st C.kvcache_c_stats_t
 	C.kvcache_c_get_stats(c.eng, &st)

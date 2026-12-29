@@ -1,11 +1,16 @@
-"""SGLang HiCache Storage Backend adapter backed by libkvcache."""
+"""SGLang HiCache Storage Backend adapter backed by libkvcache.
 
-from typing import List, Optional
+Supports both byte-buffer RadixCache interfaces and direct zero-copy PyTorch
+`Tensor.data_ptr()` paged KV pool Gather/Scatter + P/D Disaggregation Push.
+"""
+from __future__ import annotations
+
+from typing import Any, List, Optional
 from kvcache_py import KVCacheClient
 
 
 class SGLangHiCacheBackend:
-    """Drop-in HiCacheStorage interface for SGLang radix prefix caching."""
+    """Drop-in HiCacheStorage interface for SGLang radix prefix caching & P/D disaggregation."""
 
     def __init__(
         self,
@@ -56,3 +61,65 @@ class SGLangHiCacheBackend:
             if self.set(k, p):
                 count += 1
         return count
+
+    # --- Zero-Copy Tensor data_ptr() Radix Page Pool Gather/Scatter & P/D Push ---
+    def set_from_paged_tensors(
+        self,
+        key_strs: List[str],
+        k_pool: Any,
+        block_ids: List[int],
+        page_stride_bytes: int,
+        page_copy_bytes: int = 0,
+        v_pool: Any = None,
+    ) -> int:
+        keys = [self._to_key(s) for s in key_strs]
+        self.client.save_paged_tensors(
+            keys,
+            k_pool,
+            block_ids,
+            page_stride_bytes=page_stride_bytes,
+            page_copy_bytes=page_copy_bytes,
+            v_tensor_or_ptr=v_pool,
+        )
+        return len(keys)
+
+    def get_into_paged_tensors(
+        self,
+        key_strs: List[str],
+        k_pool: Any,
+        block_ids: List[int],
+        page_stride_bytes: int,
+        page_copy_bytes: int = 0,
+        v_pool: Any = None,
+    ) -> int:
+        keys = [self._to_key(s) for s in key_strs]
+        return self.client.load_paged_tensors(
+            keys,
+            k_pool,
+            block_ids,
+            page_stride_bytes=page_stride_bytes,
+            page_copy_bytes=page_copy_bytes,
+            v_tensor_or_ptr=v_pool,
+        )
+
+    def push_paged_to_decode_peer(
+        self,
+        decode_endpoint: str,
+        key_strs: List[str],
+        k_pool: Any,
+        block_ids: List[int],
+        page_stride_bytes: int,
+        page_copy_bytes: int = 0,
+        v_pool: Any = None,
+    ) -> int:
+        keys = [self._to_key(s) for s in key_strs]
+        self.client.push_paged_tensors(
+            decode_endpoint,
+            keys,
+            k_pool,
+            block_ids,
+            page_stride_bytes=page_stride_bytes,
+            page_copy_bytes=page_copy_bytes,
+            v_tensor_or_ptr=v_pool,
+        )
+        return len(keys)
