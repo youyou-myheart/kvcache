@@ -99,15 +99,20 @@ func (c *Client) Get(key string, maxBytes int) ([]byte, Tier, error) {
 	if rc == 1 {
 		return nil, TierNone, ErrNotFound
 	}
+	originTier := Tier(cTier)
 	if rc == 3 && int(cLen) > maxBytes {
-		// Retry once with exact required size.
+		// Retry once with exact required size; preserve true originTier before L1 promotion.
 		buf = make([]byte, int(cLen))
-		rc = C.kvcache_c_get_str(c.eng, cKey, unsafe.Pointer(&buf[0]), &cLen, &cTier)
+		var retryTier C.int
+		rc = C.kvcache_c_get_str(c.eng, cKey, unsafe.Pointer(&buf[0]), &cLen, &retryTier)
+		if originTier == TierNone {
+			originTier = Tier(retryTier)
+		}
 	}
 	if rc != 0 {
 		return nil, TierNone, fmt.Errorf("kvcache_c_get_str failed with status %d", int(rc))
 	}
-	return buf[:int(cLen)], Tier(cTier), nil
+	return buf[:int(cLen)], originTier, nil
 }
 
 func (c *Client) Flush(timeoutMs uint32) error {

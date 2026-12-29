@@ -126,6 +126,10 @@ if(KVCACHE_BUILD_TESTS)
     add_executable(kvcache_v5_test tests/kvcache_v5_sharded_scale_test.cpp)
     target_link_libraries(kvcache_v5_test PRIVATE kvcache kvcache_c)
     add_test(NAME kvcache_v5_sharded_scale_test COMMAND kvcache_v5_test)
+
+    add_executable(kvcache_fuzz_stress_test tests/kvcache_regression_fuzz_stress_test.cpp)
+    target_link_libraries(kvcache_fuzz_stress_test PRIVATE kvcache kvcache_c)
+    add_test(NAME kvcache_regression_fuzz_stress_test COMMAND kvcache_fuzz_stress_test)
 endif()
 
 if(KVCACHE_BUILD_BENCHMARKS)

@@ -308,8 +308,11 @@ struct KVCacheEngine::Impl {
         }
 
         if (l2) {
+            const std::size_t num_l2_stripes = std::max<std::size_t>(1, config.l2.dir_paths.size());
+            const std::size_t effective_l2_threads =
+                std::max<std::size_t>(1, std::min(config.pipeline.l2_worker_threads, num_l2_stripes));
             l2_pool = std::make_unique<BoundedBatchWorkerPool>(
-                config.pipeline.l2_worker_threads,
+                effective_l2_threads,
                 config.pipeline.max_pending_l2_items,
                 /*max_batch_size=*/16,
                 [this](std::vector<PendingTask>&& batch) {
@@ -1193,8 +1196,18 @@ std::vector<GetResult> KVCacheEngine::GetPrefixSegment(
                 if (!dst_or.ok()) break;
                 BufferHandle dst_slab = std::move(dst_or).value();
 
-                if (impl_->p2p->FetchRemoteSegment(
-                        seg.base_loc, keys.front(), total_bytes, dst_slab).ok()) {
+                Status seg_st = impl_->p2p->FetchRemoteSegment(
+                    seg.base_loc, keys.front(), total_bytes, dst_slab);
+                if (!seg_st.ok() && seg.base_loc.remote_addr != 0) {
+                    // If a concurrent duplicate PutPrefixSegment refreshed the peer's slab address
+                    // (triggering RDMA ABA guard), retry once via keyed segment resolution.
+                    RemoteBlockLocation keyed_loc = seg.base_loc;
+                    keyed_loc.remote_addr = 0;
+                    keyed_loc.rkey = 0;
+                    seg_st = impl_->p2p->FetchRemoteSegment(
+                        keyed_loc, keys.front(), total_bytes, dst_slab);
+                }
+                if (seg_st.ok()) {
                     std::vector<GetResult> out;
                     out.reserve(keys.size());
                     for (std::size_t i = 0; i < keys.size(); ++i) {

@@ -1056,6 +1056,8 @@ struct ClusterDirectoryServer::Impl {
     }
 
     void HandleClient(int client_fd) {
+        static constexpr std::size_t kMaxHttpHeaderBytes = 64 * 1024;
+        static constexpr std::size_t kMaxHttpBodyBytes = 64ULL * 1024ULL * 1024ULL;
         int one = 1;
         ::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 #ifdef SO_NOSIGPIPE
@@ -1064,17 +1066,35 @@ struct ClusterDirectoryServer::Impl {
         std::string buffer;
         char chunk[4096];
 
+        auto parse_clen = [](const std::string& hdrs, std::size_t* out_len) -> bool {
+            auto pos = hdrs.find("Content-Length:");
+            if (pos == std::string::npos) pos = hdrs.find("content-length:");
+            if (pos == std::string::npos) {
+                *out_len = 0;
+                return true;
+            }
+            try {
+                *out_len = std::stoull(hdrs.substr(pos + 15));
+                return *out_len <= kMaxHttpBodyBytes;
+            } catch (...) {
+                return false;
+            }
+        };
+
         while (running.load(std::memory_order_acquire)) {
             std::size_t hdr_end = buffer.find("\r\n\r\n");
             std::size_t content_len = 0;
             if (hdr_end != std::string::npos) {
-                const std::string hdrs = buffer.substr(0, hdr_end);
-                auto pos = hdrs.find("Content-Length:");
-                if (pos == std::string::npos) pos = hdrs.find("content-length:");
-                if (pos != std::string::npos) content_len = std::stoull(hdrs.substr(pos + 15));
+                if (hdr_end > kMaxHttpHeaderBytes ||
+                    !parse_clen(buffer.substr(0, hdr_end), &content_len)) {
+                    return;
+                }
             }
 
             while (hdr_end == std::string::npos || buffer.size() < hdr_end + 4 + content_len) {
+                if (hdr_end == std::string::npos && buffer.size() > kMaxHttpHeaderBytes) {
+                    return;
+                }
                 struct pollfd pfd{};
                 pfd.fd = client_fd;
                 pfd.events = POLLIN;
@@ -1090,10 +1110,10 @@ struct ClusterDirectoryServer::Impl {
                 if (hdr_end == std::string::npos) {
                     hdr_end = buffer.find("\r\n\r\n");
                     if (hdr_end != std::string::npos) {
-                        const std::string hdrs = buffer.substr(0, hdr_end);
-                        auto pos = hdrs.find("Content-Length:");
-                        if (pos == std::string::npos) pos = hdrs.find("content-length:");
-                        if (pos != std::string::npos) content_len = std::stoull(hdrs.substr(pos + 15));
+                        if (hdr_end > kMaxHttpHeaderBytes ||
+                            !parse_clen(buffer.substr(0, hdr_end), &content_len)) {
+                            return;
+                        }
                     }
                 }
             }
@@ -1110,7 +1130,14 @@ struct ClusterDirectoryServer::Impl {
             std::string method, uri, ver;
             line_ss >> method >> uri >> ver;
 
-            const std::string resp = HandleRequest(method, uri, body, keep_alive);
+            std::string resp;
+            try {
+                resp = HandleRequest(method, uri, body, keep_alive);
+            } catch (...) {
+                resp = BuildHttpResponse(400, "Bad Request", "malformed request payload\n", false);
+                (void)SendAll(client_fd, resp.data(), resp.size());
+                return;
+            }
             if (!SendAll(client_fd, resp.data(), resp.size()) || !keep_alive) {
                 return;
             }

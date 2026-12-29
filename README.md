@@ -84,16 +84,22 @@ kvcache/
 
 ## 快速构建、测试与四层准入验收
 
-### 1. 一键运行全套测试与准入验收（macOS / Linux）
+### 1. 一键运行全套回归与四层准入验收（macOS / Linux）
 
 ```sh
-# 单元测试 + 故障并发 + 端到端 + Python C-ABI（输出 JUnit XML）
-python3 -B tools/run_tests.py --suite all
+# 开发者日常 / pre-push 快速零警告回归（约 10s：增量 -Werror + 12 套并发 C++/Python/Go/差分混沌 Fuzz + 12-SLA 性能校验）
+python3 -B tools/run_regression.py --mode fast
 
-# 性能准入门禁（多轮中位数 SLA 校验）
+# 可选：安装本地 Git pre-push 自动回归拦截钩子
+python3 -B tools/run_regression.py --install-git-hook
+
+# 防抖重复压测（支持 --repeat N 与 --jobs 并行执行）
+python3 -B tools/run_tests.py --suite fuzz --repeat 5 --werror
+
+# 12 项全特性性能准入与基线退化比对门禁（多轮中位数 SLA + 相对基线漂移拦截）
 python3 -B tools/run_tests.py --suite gate --gate-rounds 3
 
-# 一键四层准入验收编排（Release + 性能门禁 + ASan/UBSan + TSan）
+# 一键四层准入验收编排（Release -Werror + Go CGO + 差分混沌 Fuzz + 12-SLA 门禁 + ASan/UBSan + TSan）
 python3 -B tools/run_acceptance.py --output /tmp/kvcache-acceptance-run1
 ```
 

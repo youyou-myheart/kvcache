@@ -231,6 +231,7 @@ private:
 constexpr std::uint32_t kRdmaMagicV4 = 0x4B565234u;  // "KVR4"
 constexpr std::size_t kRdmaMultiStreamThreshold = 512 * 1024;
 constexpr std::size_t kRdmaParallelQps = 4;
+constexpr std::size_t kMaxRdmaFrameBytes = 256ULL * 1024ULL * 1024ULL;  // 256 MiB DoS cap
 
 enum class RdmaWireOp : std::uint8_t {
     kRdmaReadMr = 1,       // One-sided RDMA READ validated by (remote_addr, rkey)
@@ -782,7 +783,10 @@ private:
             if (pr < 0) break;
 
             RdmaVerbFrame wr{};
-            if (!RecvExact(cfd, &wr, sizeof(wr)) || wr.magic != kRdmaMagicV4) break;
+            if (!RecvExact(cfd, &wr, sizeof(wr)) || wr.magic != kRdmaMagicV4 ||
+                wr.op < 1 || wr.op > 5) {
+                break;
+            }
 
             BlockKey key;
             std::memcpy(key.bytes.data(), wr.key, 32);
@@ -791,6 +795,9 @@ private:
             const auto op = static_cast<RdmaWireOp>(wr.op);
 
             if (op == RdmaWireOp::kPushBlock) {
+                if (wr.length == 0 || wr.length > kMaxRdmaFrameBytes) {
+                    break;  // Reject malformed/oversized RDMA push frame before allocating!
+                }
                 const std::size_t len = static_cast<std::size_t>(wr.length);
                 std::vector<std::uint8_t> buf(len);
                 if (!RecvExact(cfd, buf.data(), len)) break;
@@ -804,6 +811,9 @@ private:
             }
 
             if (op == RdmaWireOp::kRdmaWriteTarget) {
+                if (wr.length > kMaxRdmaFrameBytes) {
+                    break;
+                }
                 const std::size_t len = static_cast<std::size_t>(wr.length);
                 const std::uint64_t dst_va = wr.remote_addr + wr.offset;
 

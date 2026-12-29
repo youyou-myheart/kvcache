@@ -14,11 +14,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  linux-admission-pipeline:
+  linux-4tier-regression:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
 
       - name: Install build dependencies
         run: |
@@ -26,13 +30,18 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build python3
 
-      - name: Run 4-tier admission acceptance (Release + Gate + ASan/UBSan + TSan)
+      - name: Run 4-tier zero-warning regression (Release + Go + Fuzz + 12-SLA Gate + ASan/UBSan + TSan)
         run: |
           python3 -B tools/run_acceptance.py \
             --output /tmp/kvcache-ci-acceptance \
             --use-cmake \
+            --jobs 4 \
             --gate-rounds 3 \
             --sanitizers asan+ubsan,tsan
+
+      - name: Verify Makefile build parity & flake repeat check
+        run: |
+          python3 -B tools/run_tests.py --build-dir /tmp/kvcache-make-check --suite fuzz --repeat 3 --werror
 
       - name: Upload acceptance report & logs
         if: always()
@@ -44,15 +53,30 @@ jobs:
             /tmp/kvcache-ci-acceptance/acceptance_summary.json
             /tmp/kvcache-ci-acceptance/logs/
 
-  macos-smoke-pipeline:
+  macos-4tier-regression:
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run Release + ASan/UBSan suites on macOS
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Run 4-tier zero-warning regression on macOS (Release + Go + Fuzz + 12-SLA Gate + ASan/UBSan + TSan)
         run: |
           python3 -B tools/run_acceptance.py \
             --output /tmp/kvcache-macos-acceptance \
+            --jobs 4 \
             --gate-rounds 2 \
-            --sanitizers asan+ubsan
+            --sanitizers asan+ubsan,tsan
+
+      - name: Upload macOS acceptance report & logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kvcache-macos-acceptance
+          path: |
+            /tmp/kvcache-macos-acceptance/REPORT.md
+            /tmp/kvcache-macos-acceptance/acceptance_summary.json
+            /tmp/kvcache-macos-acceptance/logs/

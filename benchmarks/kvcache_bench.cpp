@@ -2,6 +2,7 @@
 #include "kvcache/codec.hpp"
 #include "kvcache/distributed.hpp"
 #include "kvcache/kvcache.hpp"
+#include "kvcache/transfer.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -202,6 +203,118 @@ int main(int argc, char** argv) {
     const double codec_int8_ratio = static_cast<double>(fspan.size()) / static_cast<double>(enc.size());
     const double codec_int8_mib_s = codec_mib / codec_sec;
 
+    // 8. RDMA Transport P/D Direct BatchPushToPeer & Contiguous PrefixSegment Fetch (16 MiB)
+    auto rdma_dir = CreateInMemoryClusterDirectory();
+    auto rdma_a = CreateRdmaP2PTransport({}).value();
+    auto rdma_b = CreateRdmaP2PTransport({}).value();
+    auto rnode_a = KVCacheEngine::Create(p2p_cfg_a, nullptr, rdma_dir, rdma_a).value();
+    auto rnode_b = KVCacheEngine::Create(p2p_cfg_b, nullptr, rdma_dir, rdma_b).value();
+
+    std::vector<PushBlockItem> push_items;
+    push_items.reserve(kP2PBlocks);
+    for (std::size_t i = 0; i < kP2PBlocks; ++i) {
+        auto b = rnode_a->AllocateBuffer(kBlockBytes).value();
+        std::memset(b.data(), static_cast<int>(0x40 + (i & 0x3F)), kBlockBytes);
+        push_items.push_back({HashStringToBlockKey("rdma_push_" + std::to_string(i)), std::move(b)});
+    }
+    auto trp0 = std::chrono::steady_clock::now();
+    if (!rnode_a->BatchPushToPeer(rnode_b->P2PEndpoint(), push_items).ok()) {
+        std::cerr << "Unexpected RDMA BatchPushToPeer failure\n";
+        return 1;
+    }
+    auto trp1 = std::chrono::steady_clock::now();
+    const double rdma_pd_push_mib_s = p2p_mib / std::chrono::duration<double>(trp1 - trp0).count();
+
+    // 9. Contiguous 32-Block PrefixSegment Put + 1-DMA GetPrefixSegment (32 x 256 KiB = 8 MiB)
+    const std::size_t kSegCount = 32;
+    std::vector<BlockKey> seg_keys;
+    std::vector<BufferHandle> seg_bufs;
+    seg_keys.reserve(kSegCount);
+    seg_bufs.reserve(kSegCount);
+    for (std::size_t i = 0; i < kSegCount; ++i) {
+        seg_keys.push_back(HashStringToBlockKey("bench_seg_k_" + std::to_string(i)));
+        auto sb = rnode_a->AllocateBuffer(kBlockBytes).value();
+        std::memset(sb.data(), static_cast<int>(0x20 + i), kBlockBytes);
+        seg_bufs.push_back(std::move(sb));
+    }
+    if (!rnode_a->PutPrefixSegment(seg_keys, seg_bufs).ok()) {
+        std::cerr << "PutPrefixSegment failed\n";
+        return 1;
+    }
+    auto tsg0 = std::chrono::steady_clock::now();
+    auto seg_res = rnode_b->GetPrefixSegment(seg_keys);
+    auto tsg1 = std::chrono::steady_clock::now();
+    if (seg_res.size() != kSegCount || !seg_res.back().status.ok()) {
+        std::cerr << "GetPrefixSegment failed\n";
+        return 1;
+    }
+    const double seg_mib = static_cast<double>(kSegCount * kBlockBytes) / (1024.0 * 1024.0);
+    const double prefix_segment_get_mib_s =
+        seg_mib / std::chrono::duration<double>(tsg1 - tsg0).count();
+
+    // 10. Direct Tensor data_ptr() PagedAttention Gather + Scatter (64 blocks x 256 KiB = 16 MiB)
+    const std::size_t kTensorBlocks = 64;
+    const std::size_t kHalfPage = kBlockBytes / 2;
+    std::vector<std::uint8_t> k_pool(kTensorBlocks * kHalfPage, 0x33);
+    std::vector<std::uint8_t> v_pool(kTensorBlocks * kHalfPage, 0x77);
+    std::vector<std::uint8_t> k_out(kTensorBlocks * kHalfPage, 0);
+    std::vector<std::uint8_t> v_out(kTensorBlocks * kHalfPage, 0);
+    std::vector<std::int32_t> bids(kTensorBlocks);
+    std::vector<BlockKey> tkeys;
+    tkeys.reserve(kTensorBlocks);
+    for (std::size_t i = 0; i < kTensorBlocks; ++i) {
+        bids[i] = static_cast<std::int32_t>((i * 7) % kTensorBlocks);
+        tkeys.push_back(HashStringToBlockKey("tensor_blk_" + std::to_string(i)));
+    }
+    PagedTransferEngine xfer(/*use_cuda_stream=*/false);
+    auto tpt0 = std::chrono::steady_clock::now();
+    if (!xfer.SavePagedBlocks(*eng, tkeys, k_pool.data(), v_pool.data(), bids, kHalfPage, kHalfPage).ok()) {
+        std::cerr << "SavePagedBlocks failed\n";
+        return 1;
+    }
+    auto loaded_or = xfer.LoadPagedBlocks(
+        *eng, tkeys, k_out.data(), v_out.data(), bids, kHalfPage, kHalfPage);
+    auto tpt1 = std::chrono::steady_clock::now();
+    if (!loaded_or.ok() || loaded_or.value() != kTensorBlocks) {
+        std::cerr << "LoadPagedBlocks failed\n";
+        return 1;
+    }
+    const double pt_mib = static_cast<double>(2 * kTensorBlocks * kBlockBytes) / (1024.0 * 1024.0);
+    const double paged_tensor_mib_s = pt_mib / std::chrono::duration<double>(tpt1 - tpt0).count();
+
+    // 11. 2-Shard Consistent-Hash Directory Batched Registration QPS (2,000 blocks)
+    auto ds0 = ClusterDirectoryServer::Start({}).value();
+    auto ds1 = ClusterDirectoryServer::Start({}).value();
+    auto hdir = CreateHttpClusterDirectory(ds0->Endpoint() + "|" + ds1->Endpoint()).value();
+    constexpr std::size_t kDirBatchBlocks = 2000;
+    std::vector<BlockRegistration> dregs;
+    dregs.reserve(kDirBatchBlocks);
+    for (std::size_t i = 0; i < kDirBatchBlocks; ++i) {
+        BlockRegistration br;
+        br.key = HashStringToBlockKey("dir_bench_k_" + std::to_string(i));
+        br.loc.node_id = "bench-gpu-0";
+        br.loc.endpoint = "127.0.0.1:19999";
+        br.loc.tier = Tier::kL1Memory;
+        br.loc.remote_addr = 0x1000000ULL + i * 4096ULL;
+        br.loc.rkey = 0x55AAU;
+        br.loc.byte_length = 4096;
+        dregs.push_back(std::move(br));
+    }
+    auto tdr0 = std::chrono::steady_clock::now();
+    if (!hdir->BatchRegisterBlocks(dregs, 30000).ok()) {
+        std::cerr << "BatchRegisterBlocks benchmark failed\n";
+        return 1;
+    }
+    auto tdr1 = std::chrono::steady_clock::now();
+    const double dir_batch_reg_klocs_s =
+        (static_cast<double>(kDirBatchBlocks) / 1000.0) /
+        std::chrono::duration<double>(tdr1 - tdr0).count();
+    hdir.reset();
+    ds0->Stop();
+    ds1->Stop();
+    rnode_a.reset();
+    rnode_b.reset();
+
     const double total_mib = static_cast<double>(kNumBlocks * kBlockBytes) / (1024.0 * 1024.0);
     const double l1_put_mib_s = total_mib / put_sec;
     const double l1_put_us = put_sec * 1e6 / static_cast<double>(kNumBlocks);
@@ -237,10 +350,14 @@ int main(int argc, char** argv) {
                   << "\"p2p_get_mib_s\":" << p2p_get_mib_s << ","
                   << "\"p2p_get_us\":" << p2p_get_us << ","
                   << "\"codec_int8_mib_s\":" << codec_int8_mib_s << ","
-                  << "\"codec_int8_ratio\":" << codec_int8_ratio
+                  << "\"codec_int8_ratio\":" << codec_int8_ratio << ","
+                  << "\"rdma_pd_push_mib_s\":" << rdma_pd_push_mib_s << ","
+                  << "\"prefix_segment_get_mib_s\":" << prefix_segment_get_mib_s << ","
+                  << "\"paged_tensor_mib_s\":" << paged_tensor_mib_s << ","
+                  << "\"dir_batch_reg_klocs_s\":" << dir_batch_reg_klocs_s
                   << "}\n";
     } else {
-        std::cout << "=== kvcache v2 Benchmark (" << kNumBlocks << " x " << block_kib
+        std::cout << "=== kvcache v0.5 Benchmark (" << kNumBlocks << " x " << block_kib
                   << " KiB = " << total_mib << " MiB) ===\n";
         std::cout << "  L1 Hot-Path Put (async): " << l1_put_mib_s << " MiB/s (" << l1_put_us << " us/block)\n";
         std::cout << "  L1+L2+L3 Flush Complete: " << flush_mib_s << " MiB/s\n";
@@ -249,6 +366,10 @@ int main(int argc, char** argv) {
         std::cout << "  L3 FStoreBlob Get      : " << l3_get_mib_s << " MiB/s (" << l3_get_us << " us/block)\n";
         std::cout << "  SHM Shared L1 Get      : " << shm_get_mib_s << " MiB/s (" << shm_get_us << " us/block)\n";
         std::cout << "  TCP P2P L1-to-L1 Fetch : " << p2p_get_mib_s << " MiB/s (" << p2p_get_us << " us/block)\n";
+        std::cout << "  RDMA P/D Batch Push    : " << rdma_pd_push_mib_s << " MiB/s\n";
+        std::cout << "  PrefixSegment 32x Fetch: " << prefix_segment_get_mib_s << " MiB/s\n";
+        std::cout << "  PagedTensor Gather+Scat: " << paged_tensor_mib_s << " MiB/s\n";
+        std::cout << "  2-Shard Dir Batch Reg  : " << dir_batch_reg_klocs_s << " Kblocks/s\n";
         std::cout << "  INT8 Quant Codec       : " << codec_int8_mib_s << " MiB/s (ratio=" << codec_int8_ratio << "x)\n";
     }
 

@@ -567,8 +567,10 @@ private:
         std::filesystem::create_directories(final_path.parent_path(), ec);
         if (ec) return Status::IoError("failed creating object prefix dir: " + ec.message());
 
-        const std::uint64_t seq = tmp_seq_.fetch_add(1, std::memory_order_relaxed);
-        const auto tmp_path = final_path.string() + ".part." + std::to_string(seq);
+        static std::atomic<std::uint64_t> global_tmp_seq{1};
+        const std::uint64_t seq = global_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+        const auto tmp_path = final_path.string() + ".part." +
+                              std::to_string(::getpid()) + "." + std::to_string(seq);
 
         ObjHeader hdr{};
         hdr.magic = kObjMagic;

@@ -22,6 +22,7 @@ namespace {
 constexpr std::uint32_t kP2PMagicV4 = 0x4B565034u;  // "KVP4"
 constexpr std::size_t kMultiStreamThreshold = 512 * 1024;  // >= 512 KiB uses parallel streams
 constexpr std::size_t kParallelStreams = 4;
+constexpr std::size_t kMaxP2PFrameBytes = 256ULL * 1024ULL * 1024ULL;  // 256 MiB DoS cap
 
 enum class P2POp : std::uint8_t {
     kGetFull = 1,
@@ -549,7 +550,8 @@ private:
             if (pr < 0) break;
 
             P2PRequestWire req{};
-            if (!RecvExact(client_fd, &req, sizeof(req)) || req.magic != kP2PMagicV4) {
+            if (!RecvExact(client_fd, &req, sizeof(req)) || req.magic != kP2PMagicV4 ||
+                req.op < 1 || req.op > 5) {
                 break;
             }
             BlockKey key;
@@ -560,6 +562,9 @@ private:
             const auto op = static_cast<P2POp>(req.op);
 
             if (op == P2POp::kPushBlock) {
+                if (req.range_length == 0 || req.range_length > kMaxP2PFrameBytes) {
+                    break;  // Reject malformed/oversized push frame before allocating!
+                }
                 const std::size_t payload_len = static_cast<std::size_t>(req.range_length);
                 std::vector<std::uint8_t> tmp(payload_len);
                 if (!RecvExact(client_fd, tmp.data(), payload_len)) break;
@@ -573,6 +578,9 @@ private:
             }
 
             if (op == P2POp::kWriteTarget) {
+                if (req.range_length > kMaxP2PFrameBytes) {
+                    break;
+                }
                 const std::size_t payload_len = static_cast<std::size_t>(req.range_length);
                 BufferHandle target_buf;
                 bool access_ok = false;
