@@ -6,6 +6,7 @@
 #include "memory/slab_pool.hpp"
 #include "nvme/nvme_engine.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -46,9 +47,7 @@ public:
     void Insert(const BlockKey& key) {
         if (capacity_ == 0 || ttl_.count() == 0) return;
         std::lock_guard<std::mutex> lock(mu_);
-        if (map_.size() >= capacity_) {
-            map_.clear();
-        }
+        if (map_.size() >= capacity_) map_.clear();
         map_[key] = std::chrono::steady_clock::now() + ttl_;
     }
 
@@ -65,15 +64,19 @@ private:
     std::unordered_map<BlockKey, std::chrono::steady_clock::time_point, BlockKeyHash> map_;
 };
 
-class BoundedWorkerPool {
+// Micro-batching bounded async worker pool: drains up to `max_batch_size` queued
+// items per wakeup so L3 backends pack multiple KV blocks into a single chunk/object!
+class BoundedBatchWorkerPool {
 public:
-    using Handler = std::function<void(PendingTask&&)>;
+    using BatchHandler = std::function<void(std::vector<PendingTask>&&)>;
 
-    BoundedWorkerPool(std::size_t num_threads,
-                      std::size_t max_queue_size,
-                      Handler handler,
-                      std::atomic<std::uint64_t>* dropped_counter)
+    BoundedBatchWorkerPool(std::size_t num_threads,
+                           std::size_t max_queue_size,
+                           std::size_t max_batch_size,
+                           BatchHandler handler,
+                           std::atomic<std::uint64_t>* dropped_counter)
         : max_queue_size_(max_queue_size),
+          max_batch_size_(std::max<std::size_t>(max_batch_size, 1)),
           handler_(std::move(handler)),
           dropped_counter_(dropped_counter) {
         const std::size_t n = std::max<std::size_t>(num_threads, 1);
@@ -83,7 +86,7 @@ public:
         }
     }
 
-    ~BoundedWorkerPool() { Stop(); }
+    ~BoundedBatchWorkerPool() { Stop(); }
 
     bool Enqueue(PendingTask task) {
         {
@@ -98,6 +101,25 @@ public:
         }
         cv_.notify_one();
         return true;
+    }
+
+    std::size_t EnqueueBatch(std::vector<PendingTask> tasks) {
+        std::size_t accepted = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (auto& t : tasks) {
+                if (stopping_ || queue_.size() >= max_queue_size_) {
+                    if (dropped_counter_) {
+                        dropped_counter_->fetch_add(1, std::memory_order_relaxed);
+                    }
+                    continue;
+                }
+                queue_.push_back(std::move(t));
+                ++accepted;
+            }
+        }
+        if (accepted > 0) cv_.notify_all();
+        return accepted;
     }
 
     bool Flush(std::uint32_t timeout_ms) {
@@ -125,17 +147,24 @@ public:
 private:
     void WorkerLoop() {
         while (true) {
-            PendingTask task;
+            std::vector<PendingTask> batch;
             {
                 std::unique_lock<std::mutex> lock(mu_);
                 cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
                 if (stopping_ && queue_.empty()) return;
-                task = std::move(queue_.front());
-                queue_.pop_front();
+
+                const std::size_t take = std::min(queue_.size(), max_batch_size_);
+                batch.reserve(take);
+                for (std::size_t i = 0; i < take; ++i) {
+                    batch.push_back(std::move(queue_.front()));
+                    queue_.pop_front();
+                }
                 ++active_workers_;
             }
 
-            if (handler_) handler_(std::move(task));
+            if (handler_ && !batch.empty()) {
+                handler_(std::move(batch));
+            }
 
             {
                 std::lock_guard<std::mutex> lock(mu_);
@@ -148,7 +177,8 @@ private:
     }
 
     std::size_t max_queue_size_;
-    Handler handler_;
+    std::size_t max_batch_size_;
+    BatchHandler handler_;
     std::atomic<std::uint64_t>* dropped_counter_;
     std::mutex mu_;
     std::condition_variable cv_;
@@ -172,8 +202,8 @@ struct KVCacheEngine::Impl {
     std::shared_ptr<IP2PTransport> p2p;
     std::unique_ptr<internal::CircuitBreaker> l3_cb;
     std::unique_ptr<NegativeCache> neg_cache;
-    std::unique_ptr<BoundedWorkerPool> l2_pool;
-    std::unique_ptr<BoundedWorkerPool> l3_pool;
+    std::unique_ptr<BoundedBatchWorkerPool> l2_pool;
+    std::unique_ptr<BoundedBatchWorkerPool> l3_pool;
 
     LatencyTracker l1_latency;
     LatencyTracker l2_latency;
@@ -185,6 +215,7 @@ struct KVCacheEngine::Impl {
     std::mutex sf_mu;
     std::unordered_map<BlockKey, InFlight, BlockKeyHash> in_flight;
 
+    std::atomic<double> live_load_factor{0.0};
     std::atomic<std::uint64_t> l1_hits{0};
     std::atomic<std::uint64_t> shm_hits{0};
     std::atomic<std::uint64_t> peer_p2p_hits{0};
@@ -193,6 +224,8 @@ struct KVCacheEngine::Impl {
     std::atomic<std::uint64_t> misses{0};
     std::atomic<std::uint64_t> l2_writes{0};
     std::atomic<std::uint64_t> l3_writes{0};
+    std::atomic<std::uint64_t> l3_batch_flushes{0};
+    std::atomic<std::uint64_t> l3_coalesced_gets{0};
     std::atomic<std::uint64_t> write_dropped{0};
     std::atomic<std::uint64_t> crc_mismatches{0};
     std::atomic<std::uint64_t> singleflight_dedup{0};
@@ -207,7 +240,8 @@ struct KVCacheEngine::Impl {
 
     void StartHeartbeatLoop() {
         if (!cluster_dir || !p2p) return;
-        NodeRoutingProfile prof{config.node_id, p2p->ListenEndpoint(), config.initial_load_factor};
+        NodeRoutingProfile prof{config.node_id, p2p->ListenEndpoint(),
+                                live_load_factor.load(std::memory_order_relaxed)};
         (void)cluster_dir->SendHeartbeat(prof, config.cluster_lease_ttl_ms);
 
         if (config.heartbeat_interval_ms == 0) return;
@@ -220,7 +254,7 @@ struct KVCacheEngine::Impl {
                 lk.unlock();
 
                 NodeRoutingProfile p{config.node_id, p2p->ListenEndpoint(),
-                                     config.initial_load_factor};
+                                     live_load_factor.load(std::memory_order_relaxed)};
                 (void)cluster_dir->SendHeartbeat(p, config.cluster_lease_ttl_ms);
             }
         });
@@ -236,6 +270,7 @@ struct KVCacheEngine::Impl {
     }
 
     Status Init() {
+        live_load_factor.store(config.initial_load_factor, std::memory_order_relaxed);
         slab_pool = std::make_shared<internal::AlignedSlabPool>(
             config.l1.max_bytes, config.l1.slab_alignment, config.l1.use_cuda_pinned);
 
@@ -247,7 +282,6 @@ struct KVCacheEngine::Impl {
             config.pipeline.circuit_breaker_failure_threshold,
             config.pipeline.circuit_breaker_reset_ms);
 
-        // Optional same-host multi-process SHM L1 pool.
         if (!config.l1.shm_name.empty()) {
             auto r = internal::ShmMemoryTier::Open(
                 config.l1.shm_name, config.l1.shm_max_bytes, config.l1.shm_slot_bytes);
@@ -255,7 +289,6 @@ struct KVCacheEngine::Impl {
             shm_l1 = std::move(r).value();
         }
 
-        // Optional L2 NVMe engine.
         if (config.l2.engine == NvmeEngineType::kLogSegment) {
             auto r = internal::CreateLogSegmentNvmeEngine(config.l2);
             if (!r.ok()) return r.status();
@@ -267,21 +300,24 @@ struct KVCacheEngine::Impl {
         }
 
         if (l2) {
-            l2_pool = std::make_unique<BoundedWorkerPool>(
+            l2_pool = std::make_unique<BoundedBatchWorkerPool>(
                 config.pipeline.l2_worker_threads,
                 config.pipeline.max_pending_l2_items,
-                [this](PendingTask&& task) { WriteL2(task.key, task.buffer); },
+                /*max_batch_size=*/16,
+                [this](std::vector<PendingTask>&& batch) {
+                    for (auto& t : batch) WriteL2(t.key, t.buffer);
+                },
                 &write_dropped);
         }
         if (l3) {
-            l3_pool = std::make_unique<BoundedWorkerPool>(
+            l3_pool = std::make_unique<BoundedBatchWorkerPool>(
                 config.pipeline.l3_worker_threads,
                 config.pipeline.max_pending_l3_items,
-                [this](PendingTask&& task) { WriteL3(task.key, task.buffer, task.opts); },
+                /*max_batch_size=*/32,
+                [this](std::vector<PendingTask>&& batch) { WriteL3Batch(std::move(batch)); },
                 &write_dropped);
         }
 
-        // L1 eviction hook: deregister from cluster directory + spill if configured.
         internal::MemoryTier::EvictionCallback evict_cb =
             [this](const BlockKey& k, BufferHandle buf) {
                 if (cluster_dir) {
@@ -297,7 +333,6 @@ struct KVCacheEngine::Impl {
             };
         l1 = std::make_unique<internal::MemoryTier>(config.l1, std::move(evict_cb));
 
-        // Start P2P server and background cluster heartbeat if configured.
         if (p2p) {
             Status s = p2p->StartServer([this](const BlockKey& k) -> std::optional<BufferHandle> {
                 return l1->Get(k);
@@ -358,24 +393,48 @@ struct KVCacheEngine::Impl {
         if (s.ok()) l2_writes.fetch_add(1, std::memory_order_relaxed);
     }
 
-    void WriteL3(const BlockKey& key, const BufferHandle& buf, const PutOptions& opts) {
-        if (!l3 || buf.empty()) return;
+    void WriteL3Batch(std::vector<PendingTask> batch) {
+        if (!l3 || batch.empty()) return;
         if (!l3_cb->AllowRequest()) {
-            write_dropped.fetch_add(1, std::memory_order_relaxed);
+            write_dropped.fetch_add(batch.size(), std::memory_order_relaxed);
             return;
         }
-        BufferHandle to_store = MaybeCompress(buf);
-        Status s = l3->Put(key, to_store, opts);
-        if (s.ok()) {
+
+        std::vector<BufferHandle> compressed_holders;
+        compressed_holders.reserve(batch.size());
+        std::vector<PutRequest> reqs;
+        reqs.reserve(batch.size());
+
+        for (auto& item : batch) {
+            if (item.buffer.empty()) continue;
+            compressed_holders.push_back(MaybeCompress(item.buffer));
+            reqs.push_back({item.key, compressed_holders.back(), item.opts});
+        }
+        if (reqs.empty()) return;
+
+        auto statuses = (reqs.size() == 1)
+            ? std::vector<Status>{l3->Put(reqs[0].key, reqs[0].src, reqs[0].opts)}
+            : l3->BatchPut(reqs);
+
+        if (reqs.size() > 1) {
+            l3_batch_flushes.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        bool any_ok = false;
+        for (const auto& s : statuses) {
+            if (s.ok()) {
+                any_ok = true;
+                l3_writes.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (any_ok) {
             l3_cb->RecordSuccess();
-            l3_writes.fetch_add(1, std::memory_order_relaxed);
         } else {
             l3_cb->RecordFailure();
         }
     }
 
     GetResult LoadFromLowerTiers(const BlockKey& key, const RequestOptions& opts) {
-        // 1. Try same-host SHM L1 pool first.
         if (shm_l1) {
             auto r = shm_l1->Get(key, *slab_pool);
             if (r.ok()) {
@@ -386,7 +445,6 @@ struct KVCacheEngine::Impl {
             }
         }
 
-        // 2. Try cross-node Peer L1 via ClusterDirectory + P2P/RDMA transport.
         if (opts.allow_peer_p2p && cluster_dir && p2p) {
             auto locs_or = cluster_dir->Lookup(key);
             if (locs_or.ok()) {
@@ -403,8 +461,6 @@ struct KVCacheEngine::Impl {
                         BufferHandle exact = buf.Slice(0, actual_len);
                         if (config.pipeline.promote_on_peer_hit_to_l1) {
                             l1->Put(key, exact, opts.priority);
-                            // Hotspot multi-replica diffusion: register our promoted L1 copy
-                            // so subsequent Decode peers load-balance across us too!
                             RegisterLocalReplica(key, exact);
                         }
                         peer_p2p_hits.fetch_add(1, std::memory_order_relaxed);
@@ -414,7 +470,6 @@ struct KVCacheEngine::Impl {
             }
         }
 
-        // 3. Try L2 NVMe.
         if (opts.allow_l2 && l2) {
             auto t0 = std::chrono::steady_clock::now();
             auto r = l2->Get(key, *slab_pool);
@@ -438,7 +493,6 @@ struct KVCacheEngine::Impl {
             }
         }
 
-        // 4. Try L3 Backend.
         if (opts.allow_l3 && l3) {
             if (neg_cache->Contains(key)) {
                 negative_cache_hits.fetch_add(1, std::memory_order_relaxed);
@@ -581,7 +635,6 @@ StatusOr<MatchResult> KVCacheEngine::MatchPrefix(
     MatchResult result;
     result.block_tiers.reserve(prefix_keys.size());
 
-    // Step 1: Local fast check (L1 -> SHM -> L2). Stop at first local miss or check peer L1 in batch.
     std::size_t idx = 0;
     while (idx < prefix_keys.size()) {
         if (impl_->l1->Exists(prefix_keys[idx])) {
@@ -597,7 +650,6 @@ StatusOr<MatchResult> KVCacheEngine::MatchPrefix(
         break;
     }
 
-    // Step 2: Single BatchLookup against distributed cluster directory for remaining suffix.
     if (idx < prefix_keys.size()) {
         std::vector<bool> peer_hit(prefix_keys.size() - idx, false);
         if (opts.allow_peer_p2p && impl_->cluster_dir && impl_->p2p) {
@@ -678,12 +730,240 @@ GetResult KVCacheEngine::Get(const BlockKey& key, const RequestOptions& opts) {
     return impl_->GetWithSingleflight(key, opts);
 }
 
+// Tier-aware Coalesced BatchGet:
+//   1. Resolves L1 DRAM & SHM hits locally
+//   2. Resolves Peer P2P hits via a single BatchLookup + parallel pooled fetches
+//   3. Resolves L2 NVMe hits
+//   4. Dispatches remaining L3 misses in ONE l3->BatchGet() call (triggering
+//      FStoreBlob Chunk Coalescing & S3 HTTP 206 Coalesced Range Read!)
 std::vector<GetResult> KVCacheEngine::BatchGet(
     std::span<const BlockKey> keys, const RequestOptions& opts) {
-    std::vector<GetResult> results;
-    results.reserve(keys.size());
-    for (const auto& k : keys) {
-        results.push_back(impl_->GetWithSingleflight(k, opts));
+    if (keys.size() <= 1) {
+        std::vector<GetResult> single;
+        if (keys.size() == 1) single.push_back(impl_->GetWithSingleflight(keys[0], opts));
+        return single;
+    }
+
+    std::vector<GetResult> results(keys.size());
+    std::vector<std::size_t> unresolved;
+    unresolved.reserve(keys.size());
+
+    // Pass 1: Local L1 & SHM
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        auto t0 = std::chrono::steady_clock::now();
+        if (auto hit = impl_->l1->Get(keys[i]); hit.has_value()) {
+            impl_->l1_hits.fetch_add(1, std::memory_order_relaxed);
+            impl_->l1_latency.RecordUs(std::chrono::duration<double, std::micro>(
+                                           std::chrono::steady_clock::now() - t0)
+                                           .count());
+            results[i] = {Status::Ok(), Tier::kL1Memory, std::move(*hit)};
+            continue;
+        }
+        if (impl_->shm_l1) {
+            auto sr = impl_->shm_l1->Get(keys[i], *impl_->slab_pool);
+            if (sr.ok()) {
+                BufferHandle buf = std::move(sr).value();
+                impl_->l1->Put(keys[i], buf, opts.priority);
+                impl_->shm_hits.fetch_add(1, std::memory_order_relaxed);
+                results[i] = {Status::Ok(), Tier::kShmL1, std::move(buf)};
+                continue;
+            }
+        }
+        unresolved.push_back(i);
+    }
+
+    // Pass 2: Peer L1 P2P (single BatchLookup + parallel fetch)
+    if (!unresolved.empty() && opts.allow_peer_p2p && impl_->cluster_dir && impl_->p2p) {
+        std::vector<BlockKey> peer_keys;
+        peer_keys.reserve(unresolved.size());
+        for (std::size_t idx : unresolved) peer_keys.push_back(keys[idx]);
+
+        auto batch_or = impl_->cluster_dir->BatchLookup(peer_keys);
+        if (batch_or.ok()) {
+            const auto& loc_lists = batch_or.value();
+            std::vector<std::size_t> next_unresolved;
+            for (std::size_t m = 0; m < unresolved.size(); ++m) {
+                const std::size_t orig_idx = unresolved[m];
+                bool fetched = false;
+                if (m < loc_lists.size()) {
+                    for (const auto& loc : loc_lists[m]) {
+                        if (loc.node_id == impl_->config.node_id) continue;
+                        const std::size_t alloc_sz =
+                            loc.byte_length > 0 ? loc.byte_length : (1024ULL * 1024ULL);
+                        auto buf_or = impl_->slab_pool->Allocate(alloc_sz);
+                        if (!buf_or.ok()) break;
+                        BufferHandle buf = std::move(buf_or).value();
+                        std::size_t actual_len = 0;
+                        if (impl_->p2p->FetchRemote(loc, keys[orig_idx], buf, &actual_len).ok()) {
+                            BufferHandle exact = buf.Slice(0, actual_len);
+                            if (impl_->config.pipeline.promote_on_peer_hit_to_l1) {
+                                impl_->l1->Put(keys[orig_idx], exact, opts.priority);
+                                impl_->RegisterLocalReplica(keys[orig_idx], exact);
+                            }
+                            impl_->peer_p2p_hits.fetch_add(1, std::memory_order_relaxed);
+                            results[orig_idx] = {Status::Ok(), Tier::kPeerL1, std::move(exact)};
+                            fetched = true;
+                            break;
+                        }
+                    }
+                }
+                if (!fetched) next_unresolved.push_back(orig_idx);
+            }
+            unresolved = std::move(next_unresolved);
+        }
+    }
+
+    // Pass 3: Local L2 NVMe
+    if (!unresolved.empty() && opts.allow_l2 && impl_->l2) {
+        std::vector<std::size_t> next_unresolved;
+        for (std::size_t orig_idx : unresolved) {
+            auto t0 = std::chrono::steady_clock::now();
+            auto r = impl_->l2->Get(keys[orig_idx], *impl_->slab_pool);
+            if (r.ok()) {
+                auto dec_or = impl_->MaybeDecompress(std::move(r).value());
+                if (dec_or.ok()) {
+                    BufferHandle buf = std::move(dec_or).value();
+                    if (impl_->config.pipeline.promote_on_l2_hit) {
+                        impl_->l1->Put(keys[orig_idx], buf, opts.priority);
+                    }
+                    impl_->l2_hits.fetch_add(1, std::memory_order_relaxed);
+                    impl_->l2_latency.RecordUs(std::chrono::duration<double, std::micro>(
+                                                   std::chrono::steady_clock::now() - t0)
+                                                   .count());
+                    results[orig_idx] = {Status::Ok(), Tier::kL2Nvme, std::move(buf)};
+                    continue;
+                }
+                impl_->crc_mismatches.fetch_add(1, std::memory_order_relaxed);
+                (void)impl_->l2->Remove(keys[orig_idx]);
+            } else if (r.status().code() == StatusCode::kCorrupted) {
+                impl_->crc_mismatches.fetch_add(1, std::memory_order_relaxed);
+            }
+            next_unresolved.push_back(orig_idx);
+        }
+        unresolved = std::move(next_unresolved);
+    }
+
+    // Pass 4: Coalesced L3 Backend BatchGet
+    if (!unresolved.empty() && opts.allow_l3 && impl_->l3) {
+        if (!impl_->l3_cb->AllowRequest()) {
+            for (std::size_t orig_idx : unresolved) {
+                impl_->misses.fetch_add(1, std::memory_order_relaxed);
+                results[orig_idx] = {Status::Unavailable("L3 circuit breaker open"), Tier::kNone, {}};
+            }
+            return results;
+        }
+
+        std::vector<std::size_t> l3_indices;
+        std::vector<BufferHandle> l3_bufs;
+        std::vector<std::size_t> l3_lens;
+        std::vector<GetRequest> l3_reqs;
+
+        const std::size_t default_alloc = std::min<std::size_t>(
+            std::max<std::size_t>(impl_->config.l1.slab_alignment, 1024ULL * 1024ULL),
+            impl_->config.l1.max_bytes);
+
+        for (std::size_t orig_idx : unresolved) {
+            if (impl_->neg_cache->Contains(keys[orig_idx])) {
+                impl_->negative_cache_hits.fetch_add(1, std::memory_order_relaxed);
+                impl_->misses.fetch_add(1, std::memory_order_relaxed);
+                results[orig_idx] = {Status::NotFound("negative cache hit"), Tier::kNone, {}};
+                continue;
+            }
+            auto buf_or = impl_->slab_pool->Allocate(default_alloc);
+            if (!buf_or.ok()) {
+                impl_->misses.fetch_add(1, std::memory_order_relaxed);
+                results[orig_idx] = {buf_or.status(), Tier::kNone, {}};
+                continue;
+            }
+            l3_indices.push_back(orig_idx);
+            l3_bufs.push_back(std::move(buf_or).value());
+        }
+
+        l3_lens.resize(l3_indices.size(), 0);
+        l3_reqs.reserve(l3_indices.size());
+        for (std::size_t i = 0; i < l3_indices.size(); ++i) {
+            l3_reqs.push_back({keys[l3_indices[i]], l3_bufs[i], &l3_lens[i]});
+        }
+
+        if (!l3_reqs.empty()) {
+            auto t0 = std::chrono::steady_clock::now();
+            IoContext io_ctx{opts.timeout_ms, opts.priority};
+            auto statuses = impl_->l3->BatchGet(l3_reqs, io_ctx);
+            if (l3_reqs.size() > 1) {
+                impl_->l3_coalesced_gets.fetch_add(1, std::memory_order_relaxed);
+            }
+            const double per_item_us =
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0)
+                    .count() /
+                static_cast<double>(l3_reqs.size());
+
+            bool any_hard_err = false;
+            bool any_ok_or_notfound = false;
+
+            for (std::size_t i = 0; i < l3_indices.size(); ++i) {
+                const std::size_t orig_idx = l3_indices[i];
+                const BlockKey& k = keys[orig_idx];
+                Status s = statuses[i];
+                BufferHandle buf = l3_bufs[i];
+                std::size_t actual_len = l3_lens[i];
+
+                // Dynamic resize retry if individual block exceeded 1 MiB initial buffer.
+                if (s.code() == StatusCode::kResourceExhausted && actual_len > buf.size()) {
+                    auto bigger = impl_->slab_pool->Allocate(actual_len);
+                    if (bigger.ok()) {
+                        buf = std::move(bigger).value();
+                        s = impl_->l3->Get(k, buf, &actual_len, io_ctx);
+                    }
+                }
+
+                if (s.ok()) {
+                    any_ok_or_notfound = true;
+                    auto dec_or = impl_->MaybeDecompress(buf.Slice(0, actual_len));
+                    if (!dec_or.ok()) {
+                        impl_->crc_mismatches.fetch_add(1, std::memory_order_relaxed);
+                        (void)impl_->l3->Delete(k, io_ctx);
+                        impl_->misses.fetch_add(1, std::memory_order_relaxed);
+                        results[orig_idx] = {Status::NotFound("corrupted compressed payload"),
+                                             Tier::kNone, {}};
+                        continue;
+                    }
+                    BufferHandle exact = std::move(dec_or).value();
+                    if (impl_->config.pipeline.promote_on_l3_hit_to_l1) {
+                        impl_->l1->Put(k, exact, opts.priority);
+                        impl_->RegisterLocalReplica(k, exact);
+                    }
+                    if (impl_->config.pipeline.promote_on_l3_hit_to_l2 && impl_->l2_pool) {
+                        impl_->l2_pool->Enqueue(PendingTask{k, exact, {}});
+                    }
+                    impl_->l3_hits.fetch_add(1, std::memory_order_relaxed);
+                    impl_->l3_latency.RecordUs(per_item_us);
+                    results[orig_idx] = {Status::Ok(), Tier::kL3Backend, std::move(exact)};
+                } else if (s.IsNotFound()) {
+                    any_ok_or_notfound = true;
+                    impl_->neg_cache->Insert(k);
+                    impl_->misses.fetch_add(1, std::memory_order_relaxed);
+                    results[orig_idx] = {Status::NotFound("cache miss"), Tier::kNone, {}};
+                } else if (s.code() == StatusCode::kCorrupted) {
+                    impl_->crc_mismatches.fetch_add(1, std::memory_order_relaxed);
+                    (void)impl_->l3->Delete(k, io_ctx);
+                    impl_->misses.fetch_add(1, std::memory_order_relaxed);
+                    results[orig_idx] = {Status::NotFound("corrupted block"), Tier::kNone, {}};
+                } else {
+                    any_hard_err = true;
+                    impl_->misses.fetch_add(1, std::memory_order_relaxed);
+                    results[orig_idx] = {s, Tier::kNone, {}};
+                }
+            }
+
+            if (any_ok_or_notfound) impl_->l3_cb->RecordSuccess();
+            else if (any_hard_err) impl_->l3_cb->RecordFailure();
+        }
+        return results;
+    }
+
+    for (std::size_t orig_idx : unresolved) {
+        impl_->misses.fetch_add(1, std::memory_order_relaxed);
+        results[orig_idx] = {Status::NotFound("cache miss"), Tier::kNone, {}};
     }
     return results;
 }
@@ -695,12 +975,9 @@ Status KVCacheEngine::Put(const BlockKey& key, BufferHandle buffer, const PutOpt
     impl_->neg_cache->Erase(key);
     impl_->l1->Put(key, buffer, opts.priority);
 
-    // Populate same-host SHM pool if configured.
     if (impl_->shm_l1) {
         (void)impl_->shm_l1->Put(key, buffer);
     }
-
-    // Publish L1 presence to cluster directory for peer P2P / RDMA direct reads.
     impl_->RegisterLocalReplica(key, buffer);
 
     if (impl_->config.write_policy == WritePolicy::kAsyncWriteBehind) {
@@ -708,15 +985,34 @@ Status KVCacheEngine::Put(const BlockKey& key, BufferHandle buffer, const PutOpt
         if (impl_->l3_pool) impl_->l3_pool->Enqueue(PendingTask{key, buffer, opts});
     } else if (impl_->config.write_policy == WritePolicy::kSyncWriteThrough) {
         impl_->WriteL2(key, buffer);
-        impl_->WriteL3(key, buffer, opts);
+        impl_->WriteL3Batch({PendingTask{key, buffer, opts}});
     }
     return Status::Ok();
 }
 
+// BatchPut enqueues the entire batch atomically into L2/L3 pools so L3 workers
+// pack all blocks together in a single l3->BatchPut() call!
 Status KVCacheEngine::BatchPut(std::span<const PutItem> items) {
     for (const auto& item : items) {
-        Status s = Put(item.key, item.buffer, item.opts);
-        if (!s.ok()) return s;
+        if (item.buffer.empty()) return Status::InvalidArgument("cannot put empty buffer");
+    }
+
+    std::vector<PendingTask> tasks;
+    tasks.reserve(items.size());
+    for (const auto& item : items) {
+        impl_->neg_cache->Erase(item.key);
+        impl_->l1->Put(item.key, item.buffer, item.opts.priority);
+        if (impl_->shm_l1) (void)impl_->shm_l1->Put(item.key, item.buffer);
+        impl_->RegisterLocalReplica(item.key, item.buffer);
+        tasks.push_back({item.key, item.buffer, item.opts});
+    }
+
+    if (impl_->config.write_policy == WritePolicy::kAsyncWriteBehind) {
+        if (impl_->l2_pool) impl_->l2_pool->EnqueueBatch(tasks);
+        if (impl_->l3_pool) impl_->l3_pool->EnqueueBatch(std::move(tasks));
+    } else if (impl_->config.write_policy == WritePolicy::kSyncWriteThrough) {
+        for (const auto& t : tasks) impl_->WriteL2(t.key, t.buffer);
+        impl_->WriteL3Batch(std::move(tasks));
     }
     return Status::Ok();
 }
@@ -724,12 +1020,41 @@ Status KVCacheEngine::BatchPut(std::span<const PutItem> items) {
 std::future<Status> KVCacheEngine::PrefetchAsync(
     std::vector<BlockKey> keys, const RequestOptions& opts) {
     return std::async(std::launch::async, [this, keys = std::move(keys), opts]() -> Status {
+        std::vector<BlockKey> missing;
+        missing.reserve(keys.size());
         for (const auto& k : keys) {
-            if (impl_->l1->Exists(k)) continue;
-            (void)impl_->GetWithSingleflight(k, opts);
+            if (!impl_->l1->Exists(k)) missing.push_back(k);
+        }
+        if (!missing.empty()) {
+            (void)BatchGet(missing, opts);
         }
         return Status::Ok();
     });
+}
+
+bool KVCacheEngine::Pin(const BlockKey& key) {
+    return impl_->l1->Pin(key);
+}
+
+bool KVCacheEngine::Unpin(const BlockKey& key) {
+    return impl_->l1->Unpin(key);
+}
+
+bool KVCacheEngine::IsPinned(const BlockKey& key) const {
+    return impl_->l1->IsPinned(key);
+}
+
+void KVCacheEngine::ResizeL1(std::size_t new_max_bytes) {
+    impl_->l1->ResizeMaxBytes(new_max_bytes);
+}
+
+void KVCacheEngine::SetLoadFactor(double load_factor) {
+    const double clamped = std::clamp(load_factor, 0.0, 1.0);
+    impl_->live_load_factor.store(clamped, std::memory_order_relaxed);
+    if (impl_->cluster_dir && impl_->p2p) {
+        NodeRoutingProfile p{impl_->config.node_id, impl_->p2p->ListenEndpoint(), clamped};
+        (void)impl_->cluster_dir->SendHeartbeat(p, impl_->config.cluster_lease_ttl_ms);
+    }
 }
 
 void KVCacheEngine::EvictL1(const BlockKey& key) {
@@ -759,6 +1084,7 @@ EngineStats KVCacheEngine::Stats() const {
     s.l3_hits = impl_->l3_hits.load(std::memory_order_relaxed);
     s.misses = impl_->misses.load(std::memory_order_relaxed);
     s.l1_used_bytes = impl_->l1->UsedBytes();
+    s.l1_pinned_bytes = impl_->l1->PinnedBytes();
     s.l1_entries = impl_->l1->EntryCount();
     s.l1_evictions = impl_->l1->EvictionCount();
     if (impl_->l2) {
@@ -769,6 +1095,8 @@ EngineStats KVCacheEngine::Stats() const {
     }
     s.l2_writes = impl_->l2_writes.load(std::memory_order_relaxed);
     s.l3_writes = impl_->l3_writes.load(std::memory_order_relaxed);
+    s.l3_batch_flushes = impl_->l3_batch_flushes.load(std::memory_order_relaxed);
+    s.l3_coalesced_gets = impl_->l3_coalesced_gets.load(std::memory_order_relaxed);
     s.write_dropped = impl_->write_dropped.load(std::memory_order_relaxed);
     s.crc_mismatches = impl_->crc_mismatches.load(std::memory_order_relaxed);
     s.singleflight_dedup = impl_->singleflight_dedup.load(std::memory_order_relaxed);

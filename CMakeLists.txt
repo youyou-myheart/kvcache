@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(kvcache VERSION 0.2.0 LANGUAGES C CXX)
+project(kvcache VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -79,6 +79,9 @@ target_include_directories(kvcache_c PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SO
 add_executable(kvcache_master src/master/kvcache_master.cpp)
 target_link_libraries(kvcache_master PRIVATE kvcache)
 
+add_executable(kvcache_cli src/cli/kvcache_cli.cpp)
+target_link_libraries(kvcache_cli PRIVATE kvcache)
+
 if(KVCACHE_BUILD_PYBIND)
     find_package(pybind11 REQUIRED)
     pybind11_add_module(_kvcache_ext bindings/python/pybind_kvcache.cpp)
@@ -110,6 +113,10 @@ if(KVCACHE_BUILD_TESTS)
     add_executable(kvcache_gaps_test tests/kvcache_client_and_gaps_test.cpp)
     target_link_libraries(kvcache_gaps_test PRIVATE kvcache kvcache_c)
     add_test(NAME kvcache_client_and_gaps_test COMMAND kvcache_gaps_test)
+
+    add_executable(kvcache_v3_test tests/kvcache_v3_iteration_test.cpp)
+    target_link_libraries(kvcache_v3_test PRIVATE kvcache kvcache_c)
+    add_test(NAME kvcache_v3_iteration_test COMMAND kvcache_v3_test)
 endif()
 
 if(KVCACHE_BUILD_BENCHMARKS)

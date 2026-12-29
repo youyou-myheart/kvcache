@@ -27,11 +27,18 @@ public:
     bool Exists(const BlockKey& key) const;
     std::optional<BufferHandle> Get(const BlockKey& key);
     void Put(const BlockKey& key, BufferHandle buf, std::uint8_t priority = 1);
+    bool Pin(const BlockKey& key);
+    bool Unpin(const BlockKey& key);
+    bool IsPinned(const BlockKey& key) const;
+    void ResizeMaxBytes(std::size_t new_max_bytes);
     bool Remove(const BlockKey& key);
     void Clear();
 
     std::uint64_t UsedBytes() const noexcept {
         return total_used_bytes_.load(std::memory_order_relaxed);
+    }
+    std::uint64_t PinnedBytes() const noexcept {
+        return total_pinned_bytes_.load(std::memory_order_relaxed);
     }
     std::uint64_t EntryCount() const noexcept {
         return total_entries_.load(std::memory_order_relaxed);
@@ -48,6 +55,7 @@ private:
         BufferHandle buffer;
         std::uint8_t freq = 0;       // Saturated frequency counter (0..3)
         std::uint8_t priority = 1;
+        bool pinned = false;         // Immune to eviction while pinned
         QueueKind queue = QueueKind::kProbation;
     };
 
@@ -79,6 +87,7 @@ private:
     EvictionCallback on_evict_;
     std::vector<std::unique_ptr<Shard>> shards_;
     std::atomic<std::uint64_t> total_used_bytes_{0};
+    std::atomic<std::uint64_t> total_pinned_bytes_{0};
     std::atomic<std::uint64_t> total_entries_{0};
     std::atomic<std::uint64_t> total_evictions_{0};
 };

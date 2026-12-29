@@ -180,6 +180,21 @@ class TestKVCachePythonE2E(unittest.TestCase):
                 cli.flush(3000)
                 self.assertEqual(cli["chat:req-1:blk-0"], b"turnkey_python_kv_bytes" * 64)
 
+    def test_onebox_orchestrator_and_kvcache_cli(self):
+        lib_path = resolve_lib_path()
+        build_dir = lib_path.parent if lib_path else (ROOT / "build")
+        onebox_py = ROOT / "tools" / "onebox.py"
+        with tempfile.TemporaryDirectory(prefix="kvcache_onebox_e2e_") as tmp:
+            try:
+                subprocess.run(
+                    [sys.executable, "-B", str(onebox_py), "up", "--build-dir", str(build_dir), "--root", tmp],
+                    check=True,
+                )
+                subprocess.run([sys.executable, "-B", str(onebox_py), "status", "--root", tmp], check=True)
+                subprocess.run([sys.executable, "-B", str(onebox_py), "check", "--root", tmp], check=True)
+            finally:
+                subprocess.run([sys.executable, "-B", str(onebox_py), "down", "--root", tmp], check=False)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

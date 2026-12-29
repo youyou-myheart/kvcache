@@ -59,7 +59,13 @@ std::string ExportPrometheusMetrics(
     out << "# HELP kvcache_used_bytes Current bytes occupied per local tier.\n"
         << "# TYPE kvcache_used_bytes gauge\n"
         << "kvcache_used_bytes{instance=\"" << instance << "\",tier=\"l1\"} " << s.l1_used_bytes << "\n"
+        << "kvcache_used_bytes{instance=\"" << instance << "\",tier=\"l1_pinned\"} " << s.l1_pinned_bytes << "\n"
         << "kvcache_used_bytes{instance=\"" << instance << "\",tier=\"l2\"} " << s.l2_used_bytes << "\n";
+
+    out << "# HELP kvcache_l3_batches_total Coalesced L3 batch reads and flushes.\n"
+        << "# TYPE kvcache_l3_batches_total counter\n"
+        << "kvcache_l3_batches_total{instance=\"" << instance << "\",op=\"batch_flush\"} " << s.l3_batch_flushes << "\n"
+        << "kvcache_l3_batches_total{instance=\"" << instance << "\",op=\"coalesced_get\"} " << s.l3_coalesced_gets << "\n";
 
     out << "# HELP kvcache_evictions_total Evictions and segment reclaims.\n"
         << "# TYPE kvcache_evictions_total counter\n"

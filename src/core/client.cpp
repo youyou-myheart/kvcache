@@ -1,15 +1,40 @@
 #include "kvcache/client.hpp"
+#include "common/crc32c.hpp"
 #include "common/system_info.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sstream>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
 
 namespace kvcache {
 namespace {
+
+constexpr std::uint32_t kWarmupPackMagic = 0x4B56504Bu;  // "KVPK"
+constexpr std::uint32_t kWarmupPackVersion = 1;
+
+struct PackFileHeader {
+    std::uint32_t magic = kWarmupPackMagic;
+    std::uint32_t version = kWarmupPackVersion;
+    std::uint64_t num_entries = 0;
+};
+
+struct PackEntryHeader {
+    std::uint8_t key[32]{};
+    std::uint64_t payload_len = 0;
+    std::uint32_t crc32c = 0;
+    std::uint32_t reserved = 0;
+};
 
 std::string Trim(std::string_view sv) {
     while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
@@ -50,10 +75,8 @@ StatusOr<std::shared_ptr<IStorageBackend>> BuildRemoteBackendFromUri(const Clien
         const std::string rest = uri.substr(9);
         FStoreBlobConfig fcfg;
         if (!rest.empty() && rest.front() == '/') {
-            // fstore:///local/sim/path
             fcfg.local_sim_dir = rest;
         } else {
-            // fstore://master:port/space_name
             auto slash = rest.find('/');
             fcfg.master_endpoint = (slash == std::string::npos) ? rest : rest.substr(0, slash);
             if (slash != std::string::npos && slash + 1 < rest.size()) {
@@ -70,7 +93,6 @@ StatusOr<std::shared_ptr<IStorageBackend>> BuildRemoteBackendFromUri(const Clien
     }
 
     if (uri.rfind("s3://", 0) == 0 || uri.rfind("http://", 0) == 0) {
-        // s3://host:port/bucket[/prefix]
         std::string rest = (uri.rfind("s3://", 0) == 0) ? uri.substr(5) : uri.substr(7);
         auto slash = rest.find('/');
         if (slash == std::string::npos) {
@@ -95,6 +117,130 @@ StatusOr<std::shared_ptr<IStorageBackend>> BuildRemoteBackendFromUri(const Clien
 }
 
 }  // namespace
+
+// Lightweight embedded HTTP Admin & Prometheus /metrics endpoint per SDK Client.
+struct Client::AdminServer {
+    std::atomic<int> listen_fd{-1};
+    std::uint16_t port = 0;
+    std::string host;
+    std::atomic<bool> running{false};
+    std::thread th;
+    Client* owner = nullptr;
+
+    ~AdminServer() { Stop(); }
+
+    Status Start(const std::string& listen_spec, Client* cli) {
+        owner = cli;
+        auto colon = listen_spec.rfind(':');
+        if (colon == std::string::npos) {
+            return Status::InvalidArgument("metrics_listen expected HOST:PORT, got " + listen_spec);
+        }
+        host = listen_spec.substr(0, colon);
+        const std::uint16_t req_port = static_cast<std::uint16_t>(std::stoi(listen_spec.substr(colon + 1)));
+
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return Status::IoError("failed to create metrics socket");
+        int one = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+        struct sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(req_port);
+        if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1 ||
+            ::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            ::listen(fd, 32) != 0) {
+            ::close(fd);
+            return Status::IoError("failed to bind/listen metrics server on " + listen_spec);
+        }
+
+        socklen_t len = sizeof(addr);
+        if (::getsockname(fd, reinterpret_cast<struct sockaddr*>(&addr), &len) == 0) {
+            port = ntohs(addr.sin_port);
+        }
+        listen_fd.store(fd, std::memory_order_release);
+        running.store(true, std::memory_order_release);
+        th = std::thread([this] { Loop(); });
+        return Status::Ok();
+    }
+
+    std::string Endpoint() const {
+        return "http://" + host + ":" + std::to_string(port);
+    }
+
+    void Stop() {
+        if (running.exchange(false, std::memory_order_acq_rel)) {
+            if (th.joinable()) th.join();
+        }
+        const int fd = listen_fd.exchange(-1, std::memory_order_acq_rel);
+        if (fd >= 0) ::close(fd);
+    }
+
+    void Loop() {
+        const int fd = listen_fd.load(std::memory_order_acquire);
+        while (running.load(std::memory_order_acquire)) {
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            if (::poll(&pfd, 1, 20) <= 0) continue;
+            if (!running.load(std::memory_order_acquire)) break;
+
+            struct sockaddr_in peer{};
+            socklen_t len = sizeof(peer);
+            int cfd = ::accept(fd, reinterpret_cast<struct sockaddr*>(&peer), &len);
+            if (cfd < 0) continue;
+
+            char req_buf[1024]{};
+            const ssize_t n = ::recv(cfd, req_buf, sizeof(req_buf) - 1, 0);
+            if (n > 0) {
+                std::istringstream iss(std::string(req_buf, static_cast<std::size_t>(n)));
+                std::string method, uri;
+                iss >> method >> uri;
+
+                std::string body;
+                std::string ctype = "text/plain; charset=utf-8";
+                int code = 200;
+                if (uri == "/healthz") {
+                    body = "ok\n";
+                } else if (uri == "/metrics") {
+                    body = owner->ExportPrometheus();
+                } else if (uri == "/v1/resources") {
+                    ctype = "application/json";
+                    const auto& r = owner->Resources();
+                    const auto st = owner->Stats();
+                    std::ostringstream js;
+                    js << "{"
+                       << "\"node_id\":\"" << r.node_id << "\","
+                       << "\"l1_memory_bytes\":" << r.l1_memory_bytes << ","
+                       << "\"l1_used_bytes\":" << st.l1_used_bytes << ","
+                       << "\"l1_pinned_bytes\":" << st.l1_pinned_bytes << ","
+                       << "\"shm_memory_bytes\":" << r.shm_memory_bytes << ","
+                       << "\"l2_disk_bytes\":" << r.l2_disk_bytes << ","
+                       << "\"l3_backend\":\"" << r.l3_backend_name << "\","
+                       << "\"p2p_endpoint\":\"" << r.p2p_listen_endpoint << "\","
+                       << "\"l1_hits\":" << st.l1_hits << ","
+                       << "\"l2_hits\":" << st.l2_hits << ","
+                       << "\"l3_hits\":" << st.l3_hits << ","
+                       << "\"peer_p2p_hits\":" << st.peer_p2p_hits
+                       << "}\n";
+                    body = js.str();
+                } else {
+                    code = 404;
+                    body = "not found\n";
+                }
+
+                std::ostringstream resp;
+                resp << "HTTP/1.1 " << code << (code == 200 ? " OK" : " Not Found") << "\r\n"
+                     << "Content-Type: " << ctype << "\r\n"
+                     << "Content-Length: " << body.size() << "\r\n"
+                     << "Connection: close\r\n\r\n"
+                     << body;
+                const std::string wire = resp.str();
+                (void)::send(cfd, wire.data(), wire.size(), 0);
+            }
+            ::close(cfd);
+        }
+    }
+};
 
 StatusOr<ClientOptions> ParseClientOptionsDsl(std::string_view dsl) {
     ClientOptions opts;
@@ -127,7 +273,8 @@ StatusOr<ClientOptions> ParseClientOptionsDsl(std::string_view dsl) {
         else if (k == "p2p_bind_host" || k == "p2p_host") opts.p2p_bind_host = v;
         else if (k == "p2p_bind_port" || k == "p2p_port") {
             opts.p2p_bind_port = static_cast<std::uint16_t>(std::stoi(v));
-        } else if (k == "compression") opts.compression = v;
+        } else if (k == "metrics_listen" || k == "metrics") opts.metrics_listen = v;
+        else if (k == "compression") opts.compression = v;
         else if (k == "write_policy") opts.write_policy = v;
         else if (k == "node_id") opts.node_id = v;
         else return Status::InvalidArgument("unknown ClientOptions key: " + k);
@@ -138,19 +285,19 @@ StatusOr<ClientOptions> ParseClientOptionsDsl(std::string_view dsl) {
 Client::Client(std::unique_ptr<KVCacheEngine> engine, ResolvedResources resources)
     : engine_(std::move(engine)), resources_(std::move(resources)) {}
 
-Client::~Client() = default;
+Client::~Client() {
+    if (admin_srv_) admin_srv_->Stop();
+}
 
 StatusOr<std::unique_ptr<Client>> Client::Open(const ClientOptions& opts) {
     const auto host = internal::DetectHostResources();
     EngineConfig ecfg;
     ecfg.node_id = opts.node_id.empty() ? internal::DefaultAutoNodeId() : opts.node_id;
 
-    // 1. Auto-resolve L1 host RAM quota.
     auto l1_bytes_or = internal::ParseByteQuotaSpec(opts.memory, host.total_ram_bytes, 0.25);
     if (!l1_bytes_or.ok()) return l1_bytes_or.status();
     ecfg.l1.max_bytes = std::max<std::size_t>(l1_bytes_or.value(), 64ULL * 1024ULL);
 
-    // Optional SHM shared pool.
     std::size_t resolved_shm_bytes = 0;
     if (!opts.shm.empty()) {
         ecfg.l1.shm_name = (opts.shm == "auto") ? "kvcache_default_host_shm" : opts.shm;
@@ -160,7 +307,6 @@ StatusOr<std::unique_ptr<Client>> Client::Open(const ClientOptions& opts) {
         resolved_shm_bytes = ecfg.l1.shm_max_bytes;
     }
 
-    // 2. Auto-resolve L2 NVMe drives & statvfs free capacity!
     std::size_t resolved_l2_bytes = 0;
     if (!opts.disks.empty()) {
         std::uint64_t sum_avail = 0;
@@ -175,7 +321,6 @@ StatusOr<std::unique_ptr<Client>> Client::Open(const ClientOptions& opts) {
             ecfg.l2.engine = NvmeEngineType::kLogSegment;
             ecfg.l2.dir_paths = opts.disks;
             ecfg.l2.max_bytes = std::max<std::size_t>(l2_or.value(), opts.disks.size() * 512ULL * 1024ULL);
-            // Auto-derive segment_bytes (~1/8th per-disk budget, clamped to [256KiB, 64MiB])
             const std::size_t per_disk = ecfg.l2.max_bytes / opts.disks.size();
             ecfg.l2.segment_bytes = std::clamp<std::size_t>(
                 per_disk / 4, 256ULL * 1024ULL, 64ULL * 1024ULL * 1024ULL);
@@ -183,7 +328,6 @@ StatusOr<std::unique_ptr<Client>> Client::Open(const ClientOptions& opts) {
         }
     }
 
-    // 3. Compression & Write policy.
     std::string comp = Trim(opts.compression);
     if (comp == "lz" || comp == "lz_fast") ecfg.l2_l3_compression = CompressionType::kLzFast;
     else if (comp == "int8" || comp == "int8_quant") ecfg.l2_l3_compression = CompressionType::kInt8Quant;
@@ -196,12 +340,10 @@ StatusOr<std::unique_ptr<Client>> Client::Open(const ClientOptions& opts) {
     else if (wp == "sync") ecfg.write_policy = WritePolicy::kSyncWriteThrough;
     else return Status::InvalidArgument("unknown write_policy: " + wp);
 
-    // 4. Remote L3 Backend auto-assembly.
     auto l3_or = BuildRemoteBackendFromUri(opts);
     if (!l3_or.ok()) return l3_or.status();
     auto l3 = std::move(l3_or).value();
 
-    // 5. Distributed Master + P2P auto-assembly.
     std::shared_ptr<IClusterDirectory> dir = nullptr;
     std::shared_ptr<IP2PTransport> p2p = nullptr;
     if (!Trim(opts.master).empty()) {
@@ -229,7 +371,15 @@ StatusOr<std::unique_ptr<Client>> Client::Open(const ClientOptions& opts) {
     auto eng_or = KVCacheEngine::Create(ecfg, std::move(l3), std::move(dir), std::move(p2p));
     if (!eng_or.ok()) return eng_or.status();
 
-    return std::unique_ptr<Client>(new Client(std::move(eng_or).value(), std::move(res)));
+    auto client = std::unique_ptr<Client>(new Client(std::move(eng_or).value(), std::move(res)));
+    if (!Trim(opts.metrics_listen).empty()) {
+        auto srv = std::make_unique<AdminServer>();
+        Status s = srv->Start(Trim(opts.metrics_listen), client.get());
+        if (!s.ok()) return s;
+        client->resources_.metrics_listen_endpoint = srv->Endpoint();
+        client->admin_srv_ = std::move(srv);
+    }
+    return client;
 }
 
 StatusOr<std::unique_ptr<Client>> Client::Open(std::string_view dsl) {
@@ -249,6 +399,7 @@ StatusOr<std::unique_ptr<Client>> Client::OpenFromEnv() {
     if (const char* v = std::getenv("KVCACHE_SHM"); v && v[0]) opts.shm = v;
     if (const char* v = std::getenv("KVCACHE_REMOTE"); v && v[0]) opts.remote = v;
     if (const char* v = std::getenv("KVCACHE_MASTER"); v && v[0]) opts.master = v;
+    if (const char* v = std::getenv("KVCACHE_METRICS_LISTEN"); v && v[0]) opts.metrics_listen = v;
     if (const char* v = std::getenv("KVCACHE_COMPRESSION"); v && v[0]) opts.compression = v;
     if (const char* v = std::getenv("KVCACHE_WRITE_POLICY"); v && v[0]) opts.write_policy = v;
     if (const char* v = std::getenv("KVCACHE_NODE_ID"); v && v[0]) opts.node_id = v;
@@ -282,6 +433,20 @@ Status Client::PutStr(std::string_view key, std::string_view value) {
     return Put(key, value.data(), value.size());
 }
 
+Status Client::BatchPutStr(std::span<const std::pair<std::string_view, std::string_view>> kvs) {
+    std::vector<PutItem> items;
+    items.reserve(kvs.size());
+    for (const auto& [k, v] : kvs) {
+        if (v.empty()) return Status::InvalidArgument("BatchPutStr value is empty");
+        auto buf_or = engine_->AllocateBuffer(v.size());
+        if (!buf_or.ok()) return buf_or.status();
+        BufferHandle buf = std::move(buf_or).value();
+        std::memcpy(buf.data(), v.data(), v.size());
+        items.push_back({HashStringToBlockKey(k), std::move(buf), {}});
+    }
+    return engine_->BatchPut(items);
+}
+
 StatusOr<BufferHandle> Client::GetZeroCopy(std::string_view key, Tier* out_tier) {
     auto res = engine_->Get(HashStringToBlockKey(key));
     if (out_tier) *out_tier = res.source_tier;
@@ -301,6 +466,25 @@ StatusOr<std::string> Client::GetStr(std::string_view key, Tier* out_tier) {
     if (!zc.ok()) return zc.status();
     const auto& buf = zc.value();
     return std::string(reinterpret_cast<const char*>(buf.data()), buf.size());
+}
+
+std::vector<StatusOr<std::string>> Client::BatchGetStr(std::span<const std::string_view> keys) {
+    std::vector<BlockKey> bks;
+    bks.reserve(keys.size());
+    for (auto sv : keys) bks.push_back(HashStringToBlockKey(sv));
+
+    auto res = engine_->BatchGet(bks);
+    std::vector<StatusOr<std::string>> out;
+    out.reserve(res.size());
+    for (auto& r : res) {
+        if (!r.status.ok()) {
+            out.emplace_back(r.status);
+        } else {
+            out.emplace_back(std::string(
+                reinterpret_cast<const char*>(r.buffer.data()), r.buffer.size()));
+        }
+    }
+    return out;
 }
 
 StatusOr<std::size_t> Client::GetInto(std::string_view key, void* dst, std::size_t dst_cap,
@@ -330,8 +514,135 @@ std::size_t Client::MatchPrefix(std::span<const std::string_view> prefix_keys) {
     return m.ok() ? m.value().matched_blocks : 0;
 }
 
+bool Client::Pin(std::string_view key) {
+    return engine_->Pin(HashStringToBlockKey(key));
+}
+
+bool Client::Unpin(std::string_view key) {
+    return engine_->Unpin(HashStringToBlockKey(key));
+}
+
+bool Client::IsPinned(std::string_view key) const {
+    return engine_->IsPinned(HashStringToBlockKey(key));
+}
+
+Status Client::ResizeMemory(std::string_view new_memory_quota) {
+    const auto host = internal::DetectHostResources();
+    auto bytes_or = internal::ParseByteQuotaSpec(new_memory_quota, host.total_ram_bytes, 0.25);
+    if (!bytes_or.ok()) return bytes_or.status();
+    const std::size_t b = std::max<std::size_t>(bytes_or.value(), 64ULL * 1024ULL);
+    engine_->ResizeL1(b);
+    resources_.l1_memory_bytes = b;
+    return Status::Ok();
+}
+
+void Client::SetLoadFactor(double load_factor) {
+    engine_->SetLoadFactor(load_factor);
+}
+
 void Client::EvictL1(std::string_view key) {
     engine_->EvictL1(HashStringToBlockKey(key));
+}
+
+StatusOr<std::size_t> Client::ExportPack(std::span<const std::string_view> keys,
+                                         const std::string& pack_file_path) {
+    std::vector<BlockKey> bks;
+    bks.reserve(keys.size());
+    for (auto sv : keys) bks.push_back(HashStringToBlockKey(sv));
+
+    auto results = engine_->BatchGet(bks);
+    std::vector<std::pair<BlockKey, BufferHandle>> found;
+    found.reserve(results.size());
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        if (results[i].status.ok() && !results[i].buffer.empty()) {
+            found.emplace_back(bks[i], std::move(results[i].buffer));
+        }
+    }
+
+    const std::string tmp_path = pack_file_path + ".tmp";
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return Status::IoError("failed to open pack file for writing: " + tmp_path);
+        }
+        PackFileHeader fhdr{};
+        fhdr.num_entries = found.size();
+        ofs.write(reinterpret_cast<const char*>(&fhdr), sizeof(fhdr));
+
+        for (const auto& [k, buf] : found) {
+            PackEntryHeader ehdr{};
+            std::memcpy(ehdr.key, k.bytes.data(), 32);
+            ehdr.payload_len = buf.size();
+            ehdr.crc32c = internal::Crc32c(buf.data(), buf.size());
+            ofs.write(reinterpret_cast<const char*>(&ehdr), sizeof(ehdr));
+            ofs.write(reinterpret_cast<const char*>(buf.data()),
+                      static_cast<std::streamsize>(buf.size()));
+        }
+        if (!ofs) {
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+            return Status::IoError("failed writing warmup pack file");
+        }
+    }
+
+    std::error_code ec;
+    std::filesystem::rename(tmp_path, pack_file_path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_path, ec);
+        return Status::IoError("failed atomic rename of warmup pack file");
+    }
+    return found.size();
+}
+
+StatusOr<std::size_t> Client::WarmupFromPack(const std::string& pack_file_path,
+                                             bool pin_in_l1) {
+    std::ifstream ifs(pack_file_path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return Status::IoError("failed to open warmup pack file: " + pack_file_path);
+    }
+
+    PackFileHeader fhdr{};
+    ifs.read(reinterpret_cast<char*>(&fhdr), sizeof(fhdr));
+    if (!ifs || fhdr.magic != kWarmupPackMagic || fhdr.version != kWarmupPackVersion) {
+        return Status::Corrupted("invalid warmup pack file header");
+    }
+
+    std::vector<PutItem> batch;
+    batch.reserve(static_cast<std::size_t>(fhdr.num_entries));
+
+    for (std::uint64_t i = 0; i < fhdr.num_entries; ++i) {
+        PackEntryHeader ehdr{};
+        ifs.read(reinterpret_cast<char*>(&ehdr), sizeof(ehdr));
+        if (!ifs || ehdr.payload_len == 0) {
+            return Status::Corrupted("truncated warmup pack entry header");
+        }
+        auto buf_or = engine_->AllocateBuffer(static_cast<std::size_t>(ehdr.payload_len));
+        if (!buf_or.ok()) return buf_or.status();
+        BufferHandle buf = std::move(buf_or).value();
+
+        ifs.read(reinterpret_cast<char*>(buf.data()),
+                 static_cast<std::streamsize>(ehdr.payload_len));
+        if (!ifs) {
+            return Status::Corrupted("truncated warmup pack entry payload");
+        }
+        if (internal::Crc32c(buf.data(), buf.size()) != ehdr.crc32c) {
+            return Status::Corrupted("CRC32C mismatch in warmup pack entry");
+        }
+
+        BlockKey k;
+        std::memcpy(k.bytes.data(), ehdr.key, 32);
+        batch.push_back({k, std::move(buf), PutOptions{0, 0}});
+    }
+
+    Status s = engine_->BatchPut(batch);
+    if (!s.ok()) return s;
+
+    if (pin_in_l1) {
+        for (const auto& item : batch) {
+            (void)engine_->Pin(item.key);
+        }
+    }
+    return batch.size();
 }
 
 Status Client::Flush(std::uint32_t timeout_ms) {

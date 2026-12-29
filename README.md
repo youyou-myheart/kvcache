@@ -19,8 +19,11 @@
   - 轻量级独立协调服务 `kvcache_master`（`ClusterDirectoryServer`）+ `HttpClusterDirectory`：支持跨机节点心跳/租约、宕机自动摘除、BatchLookup 全局目录、`/healthz` & `/metrics` Prometheus 监控，以及实时全集群 Cache-Aware 路由（`POST /v1/route`）。
   - `TcpP2PTransport`（预留 RDMA Verbs 一侧读钩子）：Prefill → Decode 跨进程/跨机直拉 L1 DRAM，节点宕机自动回退至 L3。
   - **PagedAttention 传输与布局转换**：`PagedTransferEngine`（支持非连续物理页 Gather/Scatter + CUDA Async Stream）、`KvCodec`（LZ-Fast 无损与分组对称 INT8 量化压缩）、`TpLayoutConverter`（TP=8 → TP=4 跨并行度头维重排）。
-  - **可观测与智能路由**：Prometheus 指标导出（含 P99 分位延迟）与 `PrefixAffinityRouter`（KV 亲和+负载综合路由）。
-  - **推理引擎零拷贝绑定**：Zero-Copy C ABI、`pybind11` 扩展、[vllm_connector.py](bindings/python/vllm_connector.py)（vLLM V1 KVConnector）与 [sglang_hicache_backend.py](bindings/python/sglang_hicache_backend.py)（SGLang HiCache）。
+- **可观测、冷启动预热与运维工具链**：
+  - 客户端内嵌 HTTP Admin/Metrics 服务（`metrics_listen=0.0.0.0:9201`，暴露 `/healthz`、`/metrics` Prometheus 抓取端点与 `/v1/resources` 实时配额 JSON）。
+  - 显式 L1 内存锁死保护（`Pin / Unpin`）、在线内存弹性扩缩容（`ResizeMemory`）与离线 `.kvpack` 快照导出/冷启动预热（`ExportPack / WarmupFromPack`）。
+  - 统一运维命令行 `kvcache_cli` 与本地双主备 HA Onebox 编排脚本 `tools/onebox.py`。
+  - 多语言绑定：Zero-Copy C ABI、`pybind11`、Python（含 vLLM V1 Connector & SGLang HiCache）以及 [Go CGO SDK](bindings/go/README.md)。
 - **推理热路径零阻塞与故障熔断**：`BatchPut` 写入 L1 即返回，后台有界队列异步刷盘/上传，队列满支持优雅丢弃（Drop-on-Full），后端异常自动熔断（Circuit Breaker），CRC32C 校验失败自动退化为 Cache Miss。
 
 ## 外部 SDK 3 行极简接入（自动接管本机内存与磁盘）

@@ -45,17 +45,19 @@ endif
 LIB_STATIC := $(BUILD_DIR)/libkvcache.a
 LIB_CAPI := $(BUILD_DIR)/libkvcache_c.$(SHARED_EXT)
 MASTER_BIN := $(BUILD_DIR)/kvcache_master
+CLI_BIN := $(BUILD_DIR)/kvcache_cli
 TEST_BIN := $(BUILD_DIR)/kvcache_test
 FAULT_BIN := $(BUILD_DIR)/kvcache_fault_test
 E2E_BIN := $(BUILD_DIR)/kvcache_e2e_test
 V2_BIN := $(BUILD_DIR)/kvcache_v2_test
 DIST_BIN := $(BUILD_DIR)/kvcache_dist_e2e_test
 GAPS_BIN := $(BUILD_DIR)/kvcache_gaps_test
+V3_BIN := $(BUILD_DIR)/kvcache_v3_test
 BENCH_BIN := $(BUILD_DIR)/kvcache_bench
 
 .PHONY: all test bench clean
 
-all: $(LIB_STATIC) $(LIB_CAPI) $(MASTER_BIN) $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(BENCH_BIN)
+all: $(LIB_STATIC) $(LIB_CAPI) $(MASTER_BIN) $(CLI_BIN) $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3_BIN) $(BENCH_BIN)
 
 $(BUILD_DIR)/obj/%.o: src/%.cpp
 	@mkdir -p $(dir $@)
@@ -71,6 +73,10 @@ $(LIB_CAPI): $(CAPI_OBJS) $(LIB_STATIC)
 $(MASTER_BIN): src/master/kvcache_master.cpp $(LIB_STATIC)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ src/master/kvcache_master.cpp $(LIB_STATIC) $(LDFLAGS)
+
+$(CLI_BIN): src/cli/kvcache_cli.cpp $(LIB_STATIC)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -o $@ src/cli/kvcache_cli.cpp $(LIB_STATIC) $(LDFLAGS)
 
 $(TEST_BIN): tests/kvcache_test.cpp $(LIB_STATIC) $(CAPI_OBJS)
 	@mkdir -p $(dir $@)
@@ -96,17 +102,22 @@ $(GAPS_BIN): tests/kvcache_client_and_gaps_test.cpp $(LIB_STATIC) $(CAPI_OBJS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_client_and_gaps_test.cpp $(CAPI_OBJS) $(LIB_STATIC) $(LDFLAGS)
 
+$(V3_BIN): tests/kvcache_v3_iteration_test.cpp $(LIB_STATIC) $(CAPI_OBJS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_v3_iteration_test.cpp $(CAPI_OBJS) $(LIB_STATIC) $(LDFLAGS)
+
 $(BENCH_BIN): benchmarks/kvcache_bench.cpp $(LIB_STATIC)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ benchmarks/kvcache_bench.cpp $(LIB_STATIC) $(LDFLAGS)
 
-test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN)
+test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3_BIN)
 	./$(TEST_BIN)
 	./$(FAULT_BIN)
 	./$(E2E_BIN)
 	./$(V2_BIN)
 	./$(DIST_BIN)
 	./$(GAPS_BIN)
+	./$(V3_BIN)
 
 bench: $(BENCH_BIN)
 	./$(BENCH_BIN)

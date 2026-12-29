@@ -73,6 +73,15 @@ public:
     std::future<Status> PrefetchAsync(
         std::vector<BlockKey> keys, const RequestOptions& opts = {});
 
+    // Explicit L1 DRAM Pin / Unpin (protects critical System Prompts / RAG blocks from eviction).
+    bool Pin(const BlockKey& key);
+    bool Unpin(const BlockKey& key);
+    bool IsPinned(const BlockKey& key) const;
+
+    // Live runtime memory quota scaling & dynamic load factor reporting to kvcache-master.
+    void ResizeL1(std::size_t new_max_bytes);
+    void SetLoadFactor(double load_factor);
+
     // Removes a block from L1 (useful for testing L2/L3/P2P fallback or explicit invalidation).
     void EvictL1(const BlockKey& key);
     void ClearL1();

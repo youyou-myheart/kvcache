@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace kvcache {
@@ -45,6 +46,10 @@ struct ClientOptions {
     std::string p2p_bind_host = "127.0.0.1";
     std::uint16_t p2p_bind_port = 0;
 
+    // Optional embedded Prometheus /metrics & /v1/resources HTTP listen address
+    // (e.g. "0.0.0.0:9201" or "127.0.0.1:0"). Empty = disabled.
+    std::string metrics_listen;
+
     // Optional L2/L3 compression: "none", "lz", or "int8".
     std::string compression = "none";
 
@@ -64,24 +69,15 @@ struct ResolvedResources {
     std::string l3_backend_name;
     std::string p2p_listen_endpoint;
     std::string master_endpoint;
+    std::string metrics_listen_endpoint;
 };
 
 // High-level ergonomic SDK Client wrapping KVCacheEngine.
 class Client {
 public:
-    // 1. Open from structured ClientOptions.
     static StatusOr<std::unique_ptr<Client>> Open(const ClientOptions& opts = {});
-
-    // 2. Open from semicolon/newline-separated DSL string:
-    //    e.g. "memory=auto:20%;disks=/tmp/nvme0,/tmp/nvme1;remote=s3://127.0.0.1:9100/kv"
     static StatusOr<std::unique_ptr<Client>> Open(std::string_view dsl);
-
-    // 3. Open from environment variables:
-    //    KVCACHE_CONFIG (full DSL) or KVCACHE_MEMORY / KVCACHE_DISKS / KVCACHE_DISK_QUOTA /
-    //    KVCACHE_SHM / KVCACHE_REMOTE / KVCACHE_MASTER / KVCACHE_COMPRESSION.
     static StatusOr<std::unique_ptr<Client>> OpenFromEnv();
-
-    // 4. Open from a simple key=value configuration file.
     static StatusOr<std::unique_ptr<Client>> OpenFromFile(const std::string& file_path);
 
     ~Client();
@@ -89,13 +85,15 @@ public:
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
 
-    // --- Ergonomic String-Key Read/Write APIs (zero BlockKey/BufferHandle boilerplate) ---
+    // --- Ergonomic String-Key Read/Write APIs ---
     Status Put(std::string_view key, const void* data, std::size_t len);
     Status Put(std::string_view key, std::span<const std::byte> data);
     Status PutStr(std::string_view key, std::string_view value);
+    Status BatchPutStr(std::span<const std::pair<std::string_view, std::string_view>> kvs);
 
     StatusOr<std::vector<std::byte>> Get(std::string_view key, Tier* out_tier = nullptr);
     StatusOr<std::string> GetStr(std::string_view key, Tier* out_tier = nullptr);
+    std::vector<StatusOr<std::string>> BatchGetStr(std::span<const std::string_view> keys);
     StatusOr<std::size_t> GetInto(std::string_view key, void* dst, std::size_t dst_cap,
                                   Tier* out_tier = nullptr);
 
@@ -104,7 +102,20 @@ public:
 
     bool Exists(std::string_view key);
     std::size_t MatchPrefix(std::span<const std::string_view> prefix_keys);
+
+    // Explicit L1 DRAM Pinning & Live Runtime Scaling.
+    bool Pin(std::string_view key);
+    bool Unpin(std::string_view key);
+    bool IsPinned(std::string_view key) const;
+    Status ResizeMemory(std::string_view new_memory_quota);
+    void SetLoadFactor(double load_factor);
     void EvictL1(std::string_view key);
+
+    // Portable `.kvpack` snapshot export & cold-pod warmup (with CRC32C integrity check).
+    StatusOr<std::size_t> ExportPack(std::span<const std::string_view> keys,
+                                     const std::string& pack_file_path);
+    StatusOr<std::size_t> WarmupFromPack(const std::string& pack_file_path,
+                                         bool pin_in_l1 = false);
 
     Status Flush(std::uint32_t timeout_ms = 5000);
     EngineStats Stats() const;
@@ -113,12 +124,13 @@ public:
     KVCacheEngine& Engine() noexcept { return *engine_; }
 
 private:
+    struct AdminServer;
     Client(std::unique_ptr<KVCacheEngine> engine, ResolvedResources resources);
     std::unique_ptr<KVCacheEngine> engine_;
     ResolvedResources resources_;
+    std::unique_ptr<AdminServer> admin_srv_;
 };
 
-// Parses DSL string ("memory=8GiB;disks=/d1,/d2;...") into ClientOptions.
 StatusOr<ClientOptions> ParseClientOptionsDsl(std::string_view dsl);
 
 }  // namespace kvcache
