@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <netinet/in.h>
@@ -82,12 +83,13 @@ std::vector<std::string> SplitTabs(const std::string& line) {
 
 }  // namespace
 
-// 64-Shard Lock-Hierarchy-Free Distributed Directory Server:
-// - `nodes_mu` (shared_mutex): protects `nodes` map of shared_ptr<NodeEntry>
-// - `shards[64]` (shared_mutex per shard): concurrent lock-free/shared-read block lookups
-// - `NodeEntry::entry_mu` (mutex): protects per-node block reverse index
-// - `snapshot_mu` (mutex): serializes optional state_file persistence
-// No two locks above are ever nested!
+// 1000+-Node Scalable 64-Shard Distributed Directory Server:
+// 1. Node-Slot Interning (`uint32_t slot_id`): eliminates two 24-byte `std::string`s
+//    (`node_id` + `endpoint`) from every replica record (32-byte POD `CompactReplicaLoc`!).
+// 2. Zero Reverse-Hash-Map Overhead: eliminates per-node `unordered_map<BlockKey, Tier>`
+//    (~72 bytes/block saved!); `/v1/route` probes prefix keys in O(|prefix|) across shards.
+// 3. Merkle-Chained Contiguous Prefix Segments (`CompactSegmentLoc`): stores 32-128 contiguous
+//    KV blocks in ONE single 64-byte record, compressing Master RAM & RPCs by 32x-128x!
 struct ClusterDirectoryServer::Impl {
     static constexpr std::size_t kNumShards = 64;
 
@@ -98,27 +100,54 @@ struct ClusterDirectoryServer::Impl {
     std::thread accept_thread;
 
     struct NodeEntry {
+        std::uint32_t slot_id = 0;
         std::string node_id;
-        mutable std::mutex entry_mu;
+        mutable std::mutex ep_mu;
         std::string endpoint;
         std::atomic<double> load_factor{0.0};
         std::atomic<std::uint64_t> expire_ms{0};
-        std::unordered_map<BlockKey, Tier, BlockKeyHash> blocks;
+        std::atomic<bool> alive{true};
+    };
+
+    // 32-byte flat POD replica location (vs ~104B + heap strings in naive RemoteBlockLocation).
+    struct CompactReplicaLoc {
+        std::uint64_t remote_addr = 0;
+        std::uint64_t expire_ms = 0;
+        std::uint32_t node_slot = 0;
+        std::uint32_t rkey = 0;
+        std::uint32_t byte_length = 0;
+        Tier tier = Tier::kL1Memory;
+    };
+
+    // 64-byte flat POD representing an entire contiguous prefix segment `[head_key .. tail_key]`.
+    struct CompactSegmentLoc {
+        BlockKey tail_key{};
+        std::uint64_t base_remote_addr = 0;
+        std::uint64_t expire_ms = 0;
+        std::uint32_t node_slot = 0;
+        std::uint32_t rkey = 0;
+        std::uint32_t block_count = 0;
+        std::uint32_t stride_bytes = 0;
+        std::uint32_t per_block_bytes = 0;
+        Tier tier = Tier::kL1Memory;
     };
 
     struct BlockShard {
         mutable std::shared_mutex mu;
-        std::unordered_map<BlockKey, std::vector<RemoteBlockLocation>, BlockKeyHash> index;
+        std::unordered_map<BlockKey, std::vector<CompactReplicaLoc>, BlockKeyHash> index;
+        std::unordered_map<BlockKey, std::vector<CompactSegmentLoc>, BlockKeyHash> segments;
     };
 
     mutable std::shared_mutex nodes_mu;
-    std::unordered_map<std::string, std::shared_ptr<NodeEntry>> nodes;
+    std::unordered_map<std::string, std::shared_ptr<NodeEntry>> nodes_by_id;
+    std::vector<std::shared_ptr<NodeEntry>> slots_table{nullptr};  // 1-indexed by `slot_id`
     std::array<BlockShard, kNumShards> shards;
     std::mutex snapshot_mu;
 
     std::atomic<std::uint64_t> last_reap_ms{0};
     std::atomic<std::uint64_t> registrations_total{0};
     std::atomic<std::uint64_t> batch_registrations_total{0};
+    std::atomic<std::uint64_t> segment_registrations_total{0};
     std::atomic<std::uint64_t> lookups_total{0};
     std::atomic<std::uint64_t> routes_total{0};
     std::atomic<std::uint64_t> reaped_nodes_total{0};
@@ -128,23 +157,62 @@ struct ClusterDirectoryServer::Impl {
         return static_cast<std::size_t>(k.FastHash64()) % kNumShards;
     }
 
+    struct LiveNodeSnap {
+        std::uint32_t slot_id = 0;
+        std::string node_id;
+        std::string endpoint;
+        double load_factor = 0.0;
+    };
+
+    std::unordered_map<std::uint32_t, LiveNodeSnap> SnapshotLiveNodesBySlot(std::uint64_t now) {
+        std::vector<std::shared_ptr<NodeEntry>> entries;
+        {
+            std::shared_lock<std::shared_mutex> nlk(nodes_mu);
+            entries.reserve(nodes_by_id.size());
+            for (const auto& [_, e] : nodes_by_id) {
+                if (e->alive.load(std::memory_order_acquire) &&
+                    e->expire_ms.load(std::memory_order_relaxed) > now) {
+                    entries.push_back(e);
+                }
+            }
+        }
+        std::unordered_map<std::uint32_t, LiveNodeSnap> out;
+        out.reserve(entries.size());
+        for (const auto& e : entries) {
+            LiveNodeSnap s;
+            s.slot_id = e->slot_id;
+            s.node_id = e->node_id;
+            {
+                std::lock_guard<std::mutex> lk(e->ep_mu);
+                s.endpoint = e->endpoint;
+            }
+            s.load_factor = e->load_factor.load(std::memory_order_relaxed);
+            out.emplace(s.slot_id, std::move(s));
+        }
+        return out;
+    }
+
     std::shared_ptr<NodeEntry> GetOrCreateNode(const std::string& node_id,
                                                const std::string& endpoint,
                                                std::uint64_t min_expire_ms) {
         std::shared_ptr<NodeEntry> entry;
         {
             std::shared_lock<std::shared_mutex> slk(nodes_mu);
-            auto it = nodes.find(node_id);
-            if (it != nodes.end()) entry = it->second;
+            auto it = nodes_by_id.find(node_id);
+            if (it != nodes_by_id.end()) entry = it->second;
         }
         if (!entry) {
             std::unique_lock<std::shared_mutex> ulk(nodes_mu);
-            auto& slot = nodes[node_id];
-            if (!slot) {
-                slot = std::make_shared<NodeEntry>();
-                slot->node_id = node_id;
+            auto it = nodes_by_id.find(node_id);
+            if (it != nodes_by_id.end()) {
+                entry = it->second;
+            } else {
+                entry = std::make_shared<NodeEntry>();
+                entry->slot_id = static_cast<std::uint32_t>(slots_table.size());
+                entry->node_id = node_id;
+                slots_table.push_back(entry);
+                nodes_by_id.emplace(node_id, entry);
             }
-            entry = slot;
         }
 
         std::uint64_t cur_exp = entry->expire_ms.load(std::memory_order_relaxed);
@@ -152,18 +220,50 @@ struct ClusterDirectoryServer::Impl {
                !entry->expire_ms.compare_exchange_weak(cur_exp, min_expire_ms)) {
         }
         if (!endpoint.empty()) {
-            std::lock_guard<std::mutex> elk(entry->entry_mu);
+            std::lock_guard<std::mutex> elk(entry->ep_mu);
             entry->endpoint = endpoint;
         }
         return entry;
     }
 
-    void RemoveNodeBlocksFromShards(const std::string& node_id,
-                                    const std::vector<BlockKey>& keys) {
-        std::array<std::vector<BlockKey>, kNumShards> grouped;
-        for (const auto& k : keys) {
-            grouped[ShardFor(k)].push_back(k);
+    std::uint32_t FindNodeSlot(const std::string& node_id) {
+        std::shared_lock<std::shared_mutex> slk(nodes_mu);
+        auto it = nodes_by_id.find(node_id);
+        return (it != nodes_by_id.end()) ? it->second->slot_id : 0;
+    }
+
+    void PurgeDeadSlotFromShards(std::uint32_t dead_slot) {
+        if (dead_slot == 0) return;
+        for (std::size_t s = 0; s < kNumShards; ++s) {
+            std::unique_lock<std::shared_mutex> slk(shards[s].mu);
+            for (auto it = shards[s].index.begin(); it != shards[s].index.end();) {
+                auto& vec = it->second;
+                vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                         [dead_slot](const CompactReplicaLoc& loc) {
+                                             return loc.node_slot == dead_slot;
+                                         }),
+                          vec.end());
+                if (vec.empty()) it = shards[s].index.erase(it);
+                else ++it;
+            }
+            for (auto it = shards[s].segments.begin(); it != shards[s].segments.end();) {
+                auto& vec = it->second;
+                vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                         [dead_slot](const CompactSegmentLoc& seg) {
+                                             return seg.node_slot == dead_slot;
+                                         }),
+                          vec.end());
+                if (vec.empty()) it = shards[s].segments.erase(it);
+                else ++it;
+            }
         }
+    }
+
+    void RemoveNodeBlocksFromShards(std::uint32_t slot_id, const std::vector<BlockKey>& keys) {
+        if (slot_id == 0 || keys.empty()) return;
+        std::array<std::vector<BlockKey>, kNumShards> grouped;
+        for (const auto& k : keys) grouped[ShardFor(k)].push_back(k);
+
         for (std::size_t s = 0; s < kNumShards; ++s) {
             if (grouped[s].empty()) continue;
             std::unique_lock<std::shared_mutex> slk(shards[s].mu);
@@ -172,8 +272,8 @@ struct ClusterDirectoryServer::Impl {
                 if (bit == shards[s].index.end()) continue;
                 auto& vec = bit->second;
                 vec.erase(std::remove_if(vec.begin(), vec.end(),
-                                         [&](const RemoteBlockLocation& loc) {
-                                             return loc.node_id == node_id;
+                                         [slot_id](const CompactReplicaLoc& loc) {
+                                             return loc.node_slot == slot_id;
                                          }),
                           vec.end());
                 if (vec.empty()) shards[s].index.erase(bit);
@@ -185,19 +285,13 @@ struct ClusterDirectoryServer::Impl {
         std::shared_ptr<NodeEntry> victim;
         {
             std::unique_lock<std::shared_mutex> ulk(nodes_mu);
-            auto it = nodes.find(node_id);
-            if (it == nodes.end()) return;
+            auto it = nodes_by_id.find(node_id);
+            if (it == nodes_by_id.end()) return;
             victim = std::move(it->second);
-            nodes.erase(it);
+            victim->alive.store(false, std::memory_order_release);
+            nodes_by_id.erase(it);
         }
-        std::vector<BlockKey> victim_keys;
-        {
-            std::lock_guard<std::mutex> elk(victim->entry_mu);
-            victim_keys.reserve(victim->blocks.size());
-            for (const auto& [k, _tier] : victim->blocks) victim_keys.push_back(k);
-            victim->blocks.clear();
-        }
-        RemoveNodeBlocksFromShards(node_id, victim_keys);
+        PurgeDeadSlotFromShards(victim->slot_id);
     }
 
     void MaybePruneExpired(std::uint64_t now, bool force = false) {
@@ -215,19 +309,18 @@ struct ClusterDirectoryServer::Impl {
         std::vector<std::string> dead_ids;
         {
             std::shared_lock<std::shared_mutex> slk(nodes_mu);
-            for (const auto& [nid, entry] : nodes) {
+            for (const auto& [nid, entry] : nodes_by_id) {
                 if (entry->expire_ms.load(std::memory_order_relaxed) <= now) {
                     dead_ids.push_back(nid);
                 }
             }
         }
         for (const auto& nid : dead_ids) {
-            // Re-verify expiration before removal in case a heartbeat raced in!
             bool still_expired = false;
             {
                 std::shared_lock<std::shared_mutex> slk(nodes_mu);
-                auto it = nodes.find(nid);
-                if (it != nodes.end() &&
+                auto it = nodes_by_id.find(nid);
+                if (it != nodes_by_id.end() &&
                     it->second->expire_ms.load(std::memory_order_relaxed) <= now) {
                     still_expired = true;
                 }
@@ -241,33 +334,37 @@ struct ClusterDirectoryServer::Impl {
 
     void SaveStateSnapshot() {
         if (cfg.state_file.empty()) return;
-        std::vector<std::tuple<std::string, std::string, double>> snap_nodes;
-        {
-            std::shared_lock<std::shared_mutex> slk(nodes_mu);
-            snap_nodes.reserve(nodes.size());
-            for (const auto& [nid, entry] : nodes) {
-                std::string ep;
-                {
-                    std::lock_guard<std::mutex> elk(entry->entry_mu);
-                    ep = entry->endpoint;
-                }
-                snap_nodes.emplace_back(
-                    nid, std::move(ep), entry->load_factor.load(std::memory_order_relaxed));
-            }
-        }
+        const std::uint64_t now = NowMs();
+        const auto live_slots = SnapshotLiveNodesBySlot(now);
 
         std::ostringstream content;
-        for (const auto& [nid, ep, load] : snap_nodes) {
-            content << "N\t" << nid << "\t" << ep << "\t" << load << "\n";
+        for (const auto& [_, snap] : live_slots) {
+            content << "N\t" << snap.node_id << "\t" << snap.endpoint << "\t"
+                    << snap.load_factor << "\n";
         }
         for (std::size_t s = 0; s < kNumShards; ++s) {
             std::shared_lock<std::shared_mutex> slk(shards[s].mu);
             for (const auto& [key, vec] : shards[s].index) {
                 const std::string hex = key.ToHex();
                 for (const auto& loc : vec) {
-                    content << "B\t" << hex << "\t" << loc.node_id << "\t" << loc.endpoint << "\t"
-                            << static_cast<int>(loc.tier) << "\t" << loc.remote_addr << "\t"
-                            << loc.rkey << "\t" << loc.byte_length << "\n";
+                    auto nit = live_slots.find(loc.node_slot);
+                    if (nit == live_slots.end()) continue;
+                    content << "B\t" << hex << "\t" << nit->second.node_id << "\t"
+                            << nit->second.endpoint << "\t" << static_cast<int>(loc.tier) << "\t"
+                            << loc.remote_addr << "\t" << loc.rkey << "\t"
+                            << loc.byte_length << "\n";
+                }
+            }
+            for (const auto& [head_k, vec] : shards[s].segments) {
+                const std::string head_hex = head_k.ToHex();
+                for (const auto& seg : vec) {
+                    auto nit = live_slots.find(seg.node_slot);
+                    if (nit == live_slots.end()) continue;
+                    content << "S\t" << head_hex << "\t" << seg.tail_key.ToHex() << "\t"
+                            << seg.block_count << "\t" << seg.stride_bytes << "\t"
+                            << nit->second.node_id << "\t" << nit->second.endpoint << "\t"
+                            << static_cast<int>(seg.tier) << "\t" << seg.base_remote_addr << "\t"
+                            << seg.rkey << "\t" << seg.per_block_bytes << "\n";
                 }
             }
         }
@@ -300,66 +397,89 @@ struct ClusterDirectoryServer::Impl {
             } else if (cols[0] == "B" && cols.size() >= 8) {
                 auto k = BlockKey::FromHex(cols[1]);
                 if (!k.has_value()) continue;
-                RemoteBlockLocation loc;
-                loc.node_id = cols[2];
-                loc.endpoint = cols[3];
-                loc.tier = static_cast<Tier>(std::stoi(cols[4]));
-                loc.remote_addr = std::stoull(cols[5]);
-                loc.rkey = static_cast<std::uint32_t>(std::stoul(cols[6]));
-                loc.byte_length = std::stoull(cols[7]);
-                loc.expire_ms = exp;
+                auto ne = GetOrCreateNode(cols[2], cols[3], exp);
+                CompactReplicaLoc cloc;
+                cloc.node_slot = ne->slot_id;
+                cloc.tier = static_cast<Tier>(std::stoi(cols[4]));
+                cloc.remote_addr = std::stoull(cols[5]);
+                cloc.rkey = static_cast<std::uint32_t>(std::stoul(cols[6]));
+                cloc.byte_length = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(std::stoull(cols[7]), std::numeric_limits<std::uint32_t>::max()));
+                cloc.expire_ms = exp;
 
-                auto ne = GetOrCreateNode(loc.node_id, loc.endpoint, exp);
-                {
-                    std::lock_guard<std::mutex> elk(ne->entry_mu);
-                    ne->blocks[*k] = loc.tier;
-                }
                 auto& shard = shards[ShardFor(*k)];
                 std::unique_lock<std::shared_mutex> slk(shard.mu);
-                shard.index[*k].push_back(std::move(loc));
+                shard.index[*k].push_back(cloc);
+            } else if (cols[0] == "S" && cols.size() >= 11) {
+                auto hk = BlockKey::FromHex(cols[1]);
+                auto tk = BlockKey::FromHex(cols[2]);
+                if (!hk.has_value() || !tk.has_value()) continue;
+                auto ne = GetOrCreateNode(cols[5], cols[6], exp);
+                CompactSegmentLoc cseg;
+                cseg.tail_key = *tk;
+                cseg.block_count = static_cast<std::uint32_t>(std::stoul(cols[3]));
+                cseg.stride_bytes = static_cast<std::uint32_t>(std::stoul(cols[4]));
+                cseg.node_slot = ne->slot_id;
+                cseg.tier = static_cast<Tier>(std::stoi(cols[7]));
+                cseg.base_remote_addr = std::stoull(cols[8]);
+                cseg.rkey = static_cast<std::uint32_t>(std::stoul(cols[9]));
+                cseg.per_block_bytes = static_cast<std::uint32_t>(std::stoul(cols[10]));
+                cseg.expire_ms = exp;
+
+                auto& shard = shards[ShardFor(*hk)];
+                std::unique_lock<std::shared_mutex> slk(shard.mu);
+                shard.segments[*hk].push_back(cseg);
             }
         }
     }
 
+    struct ResolvedCompactItem {
+        BlockKey key;
+        CompactReplicaLoc loc;
+    };
+
     void ApplyBatchRegistrations(const std::vector<BlockRegistration>& regs, std::uint64_t now) {
         if (regs.empty()) return;
 
-        // 1. Update node entries & reverse block tables per node_id (flat locking).
-        std::unordered_map<std::string, std::vector<const BlockRegistration*>> by_node;
+        // 1. Resolve/intern each distinct node_id ONCE into its compact 32-bit `slot_id`.
+        std::unordered_map<std::string, std::uint32_t> slot_cache;
+        std::unordered_map<std::string, std::pair<std::string, std::uint64_t>> node_meta;
         for (const auto& r : regs) {
-            by_node[r.loc.node_id].push_back(&r);
+            auto& m = node_meta[r.loc.node_id];
+            if (!r.loc.endpoint.empty()) m.first = r.loc.endpoint;
+            if (r.loc.expire_ms > m.second) m.second = r.loc.expire_ms;
         }
-        for (const auto& [nid, items] : by_node) {
-            std::uint64_t max_exp = 0;
-            std::string ep;
-            for (const auto* item : items) {
-                if (item->loc.expire_ms > max_exp) max_exp = item->loc.expire_ms;
-                if (!item->loc.endpoint.empty()) ep = item->loc.endpoint;
-            }
-            auto ne = GetOrCreateNode(nid, ep, max_exp);
-            std::lock_guard<std::mutex> elk(ne->entry_mu);
-            for (const auto* item : items) {
-                ne->blocks[item->key] = item->loc.tier;
-            }
+        for (const auto& [nid, meta] : node_meta) {
+            auto ne = GetOrCreateNode(nid, meta.first, meta.second);
+            slot_cache.emplace(nid, ne->slot_id);
         }
 
-        // 2. Group by shard (0..63) so each affected shard lock is taken once!
-        std::array<std::vector<const BlockRegistration*>, kNumShards> by_shard;
+        // 2. Group compact 32-byte POD entries by shard (0..63) — 1 lock acquisition per shard!
+        std::array<std::vector<ResolvedCompactItem>, kNumShards> by_shard;
         for (const auto& r : regs) {
-            by_shard[ShardFor(r.key)].push_back(&r);
+            CompactReplicaLoc cloc;
+            cloc.remote_addr = r.loc.remote_addr;
+            cloc.expire_ms = r.loc.expire_ms;
+            cloc.node_slot = slot_cache[r.loc.node_id];
+            cloc.rkey = r.loc.rkey;
+            cloc.byte_length = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(r.loc.byte_length, std::numeric_limits<std::uint32_t>::max()));
+            cloc.tier = r.loc.tier;
+            by_shard[ShardFor(r.key)].push_back(ResolvedCompactItem{r.key, cloc});
         }
+
         for (std::size_t s = 0; s < kNumShards; ++s) {
             if (by_shard[s].empty()) continue;
             std::unique_lock<std::shared_mutex> slk(shards[s].mu);
-            for (const auto* item : by_shard[s]) {
-                auto& vec = shards[s].index[item->key];
+            for (const auto& item : by_shard[s]) {
+                auto& vec = shards[s].index[item.key];
                 vec.erase(std::remove_if(vec.begin(), vec.end(),
-                                         [&](const RemoteBlockLocation& e) {
+                                         [&](const CompactReplicaLoc& e) {
                                              return e.expire_ms <= now ||
-                                                    e.node_id == item->loc.node_id;
+                                                    e.node_slot == item.loc.node_slot;
                                          }),
                           vec.end());
-                vec.push_back(item->loc);
+                vec.push_back(item.loc);
             }
         }
         registrations_total.fetch_add(regs.size(), std::memory_order_relaxed);
@@ -386,17 +506,38 @@ struct ClusterDirectoryServer::Impl {
         }
 
         if (method == "GET" && uri == "/metrics") {
-            MaybePruneExpired(NowMs(), /*force=*/true);
+            const std::uint64_t now = NowMs();
+            MaybePruneExpired(now, /*force=*/true);
             std::size_t live_nodes = 0;
             {
                 std::shared_lock<std::shared_mutex> nlk(nodes_mu);
-                live_nodes = nodes.size();
+                live_nodes = nodes_by_id.size();
             }
             std::size_t total_blocks = 0;
+            std::size_t total_replicas = 0;
+            std::size_t total_segments = 0;
+            std::size_t segment_logical_blocks = 0;
             for (std::size_t s = 0; s < kNumShards; ++s) {
                 std::shared_lock<std::shared_mutex> slk(shards[s].mu);
                 total_blocks += shards[s].index.size();
+                for (const auto& [_, vec] : shards[s].index) {
+                    total_replicas += vec.size();
+                }
+                for (const auto& [_, svec] : shards[s].segments) {
+                    for (const auto& seg : svec) {
+                        if (seg.expire_ms > now) {
+                            ++total_segments;
+                            segment_logical_blocks += seg.block_count;
+                        }
+                    }
+                }
             }
+            const std::size_t est_bytes =
+                live_nodes * 128 +
+                total_blocks * (sizeof(BlockKey) + 24) +
+                total_replicas * sizeof(CompactReplicaLoc) +
+                total_segments * (sizeof(BlockKey) + sizeof(CompactSegmentLoc) + 24);
+
             std::ostringstream m;
             m << "# HELP kvcache_master_live_nodes Number of healthy registered inference nodes.\n"
               << "# TYPE kvcache_master_live_nodes gauge\n"
@@ -404,12 +545,24 @@ struct ClusterDirectoryServer::Impl {
               << "# HELP kvcache_master_registered_blocks Distinct BlockKeys tracked across 64 directory shards.\n"
               << "# TYPE kvcache_master_registered_blocks gauge\n"
               << "kvcache_master_registered_blocks " << total_blocks << "\n"
+              << "# HELP kvcache_master_registered_segments Compressed contiguous prefix segment entries.\n"
+              << "# TYPE kvcache_master_registered_segments gauge\n"
+              << "kvcache_master_registered_segments " << total_segments << "\n"
+              << "# HELP kvcache_master_segment_logical_blocks Logical KV blocks represented by compressed prefix segments.\n"
+              << "# TYPE kvcache_master_segment_logical_blocks gauge\n"
+              << "kvcache_master_segment_logical_blocks " << segment_logical_blocks << "\n"
+              << "# HELP kvcache_master_estimated_index_bytes Estimated in-memory directory index footprint in bytes.\n"
+              << "# TYPE kvcache_master_estimated_index_bytes gauge\n"
+              << "kvcache_master_estimated_index_bytes " << est_bytes << "\n"
               << "# HELP kvcache_master_registrations_total Total block registrations.\n"
               << "# TYPE kvcache_master_registrations_total counter\n"
               << "kvcache_master_registrations_total " << registrations_total.load() << "\n"
               << "# HELP kvcache_master_batch_registrations_total Total batched block registration RPCs.\n"
               << "# TYPE kvcache_master_batch_registrations_total counter\n"
               << "kvcache_master_batch_registrations_total " << batch_registrations_total.load() << "\n"
+              << "# HELP kvcache_master_segment_registrations_total Total prefix segment registration RPCs.\n"
+              << "# TYPE kvcache_master_segment_registrations_total counter\n"
+              << "kvcache_master_segment_registrations_total " << segment_registrations_total.load() << "\n"
               << "# HELP kvcache_master_lookups_total Total batch lookup requests.\n"
               << "# TYPE kvcache_master_lookups_total counter\n"
               << "kvcache_master_lookups_total " << lookups_total.load() << "\n"
@@ -428,14 +581,14 @@ struct ClusterDirectoryServer::Impl {
             std::vector<std::shared_ptr<NodeEntry>> snap;
             {
                 std::shared_lock<std::shared_mutex> nlk(nodes_mu);
-                snap.reserve(nodes.size());
-                for (const auto& [_, e] : nodes) snap.push_back(e);
+                snap.reserve(nodes_by_id.size());
+                for (const auto& [_, e] : nodes_by_id) snap.push_back(e);
             }
             std::ostringstream out;
             for (const auto& entry : snap) {
                 std::string ep;
                 {
-                    std::lock_guard<std::mutex> elk(entry->entry_mu);
+                    std::lock_guard<std::mutex> elk(entry->ep_mu);
                     ep = entry->endpoint;
                 }
                 const std::uint64_t exp = entry->expire_ms.load(std::memory_order_relaxed);
@@ -507,35 +660,192 @@ struct ClusterDirectoryServer::Impl {
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
 
+        // Accepts both compact node-grouped batches (`@H\tnode_id\tendpoint\ttier\tttl_ms` +
+        // `<hex>\t<addr>\t<rkey>\t<len>`) and legacy 8-column TSV lines!
         if (method == "POST" && uri == "/v1/block/batch_register") {
             const auto lines = ParseLines(body);
             const std::uint64_t now = NowMs();
             std::vector<BlockRegistration> regs;
             regs.reserve(lines.size());
+
+            std::string cur_node;
+            std::string cur_ep;
+            Tier cur_tier = Tier::kL1Memory;
+            std::uint64_t cur_exp = now + cfg.default_lease_ttl_ms;
+
             for (const auto& ln : lines) {
                 const auto cols = SplitTabs(ln);
-                if (cols.size() < 7) continue;
-                auto key_opt = BlockKey::FromHex(cols[0]);
-                if (!key_opt.has_value() || cols[1].empty()) continue;
-                const std::uint32_t ttl =
-                    (cols.size() >= 8) ? static_cast<std::uint32_t>(std::stoul(cols[7]))
-                                       : cfg.default_lease_ttl_ms;
-                BlockRegistration reg;
-                reg.key = *key_opt;
-                reg.loc.node_id = cols[1];
-                reg.loc.endpoint = cols[2];
-                reg.loc.tier = static_cast<Tier>(std::stoi(cols[3]));
-                reg.loc.remote_addr = std::stoull(cols[4]);
-                reg.loc.rkey = static_cast<std::uint32_t>(std::stoul(cols[5]));
-                reg.loc.byte_length = std::stoull(cols[6]);
-                reg.loc.expire_ms = now + (ttl > 0 ? ttl : cfg.default_lease_ttl_ms);
-                regs.push_back(std::move(reg));
+                if (cols.empty()) continue;
+                if (cols[0] == "@H" && cols.size() >= 5) {
+                    cur_node = cols[1];
+                    cur_ep = cols[2];
+                    cur_tier = static_cast<Tier>(std::stoi(cols[3]));
+                    const std::uint32_t ttl = static_cast<std::uint32_t>(std::stoul(cols[4]));
+                    cur_exp = now + (ttl > 0 ? ttl : cfg.default_lease_ttl_ms);
+                    continue;
+                }
+                if (cols.size() == 4 && !cur_node.empty()) {
+                    auto key_opt = BlockKey::FromHex(cols[0]);
+                    if (!key_opt.has_value()) continue;
+                    BlockRegistration reg;
+                    reg.key = *key_opt;
+                    reg.loc.node_id = cur_node;
+                    reg.loc.endpoint = cur_ep;
+                    reg.loc.tier = cur_tier;
+                    reg.loc.remote_addr = std::stoull(cols[1]);
+                    reg.loc.rkey = static_cast<std::uint32_t>(std::stoul(cols[2]));
+                    reg.loc.byte_length = std::stoull(cols[3]);
+                    reg.loc.expire_ms = cur_exp;
+                    regs.push_back(std::move(reg));
+                } else if (cols.size() >= 7) {
+                    auto key_opt = BlockKey::FromHex(cols[0]);
+                    if (!key_opt.has_value() || cols[1].empty()) continue;
+                    const std::uint32_t ttl =
+                        (cols.size() >= 8) ? static_cast<std::uint32_t>(std::stoul(cols[7]))
+                                           : cfg.default_lease_ttl_ms;
+                    BlockRegistration reg;
+                    reg.key = *key_opt;
+                    reg.loc.node_id = cols[1];
+                    reg.loc.endpoint = cols[2];
+                    reg.loc.tier = static_cast<Tier>(std::stoi(cols[3]));
+                    reg.loc.remote_addr = std::stoull(cols[4]);
+                    reg.loc.rkey = static_cast<std::uint32_t>(std::stoul(cols[5]));
+                    reg.loc.byte_length = std::stoull(cols[6]);
+                    reg.loc.expire_ms = now + (ttl > 0 ? ttl : cfg.default_lease_ttl_ms);
+                    regs.push_back(std::move(reg));
+                }
             }
             MaybePruneExpired(now);
             ApplyBatchRegistrations(regs, now);
             batch_registrations_total.fetch_add(1, std::memory_order_relaxed);
             SaveStateSnapshot();
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
+        }
+
+        // Merkle-Chained Contiguous Prefix Segment Registration (1 record = 32..128 blocks!)
+        if (method == "POST" && uri == "/v1/segment/register") {
+            auto kv = ParseKvLines(body);
+            auto head_opt = BlockKey::FromHex(kv["head_key"]);
+            auto tail_opt = BlockKey::FromHex(kv["tail_key"]);
+            const std::string node_id = kv["node_id"];
+            const std::uint32_t count =
+                kv.count("block_count") ? static_cast<std::uint32_t>(std::stoul(kv["block_count"])) : 0;
+            const std::uint32_t stride =
+                kv.count("stride_bytes") ? static_cast<std::uint32_t>(std::stoul(kv["stride_bytes"])) : 0;
+            if (!head_opt.has_value() || !tail_opt.has_value() || node_id.empty() ||
+                count == 0 || stride == 0) {
+                return BuildHttpResponse(400, "Bad Request", "invalid segment fields\n", keep_alive);
+            }
+            const std::uint32_t ttl =
+                kv.count("ttl_ms") ? static_cast<std::uint32_t>(std::stoul(kv["ttl_ms"]))
+                                   : cfg.default_lease_ttl_ms;
+            const std::uint64_t now = NowMs();
+            const std::uint64_t exp = now + (ttl > 0 ? ttl : cfg.default_lease_ttl_ms);
+
+            MaybePruneExpired(now);
+            auto ne = GetOrCreateNode(node_id, kv["endpoint"], exp);
+
+            CompactSegmentLoc cseg;
+            cseg.tail_key = *tail_opt;
+            cseg.base_remote_addr = kv.count("remote_addr") ? std::stoull(kv["remote_addr"]) : 0;
+            cseg.expire_ms = exp;
+            cseg.node_slot = ne->slot_id;
+            cseg.rkey = kv.count("rkey") ? static_cast<std::uint32_t>(std::stoul(kv["rkey"])) : 0;
+            cseg.block_count = count;
+            cseg.stride_bytes = stride;
+            cseg.per_block_bytes =
+                kv.count("byte_length") ? static_cast<std::uint32_t>(std::stoul(kv["byte_length"])) : stride;
+            cseg.tier = static_cast<Tier>(kv.count("tier") ? std::stoi(kv["tier"]) : 1);
+
+            auto& shard = shards[ShardFor(*head_opt)];
+            {
+                std::unique_lock<std::shared_mutex> slk(shard.mu);
+                auto& vec = shard.segments[*head_opt];
+                vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                         [&](const CompactSegmentLoc& e) {
+                                             return e.expire_ms <= now ||
+                                                    (e.node_slot == cseg.node_slot &&
+                                                     e.tail_key == cseg.tail_key &&
+                                                     e.block_count == cseg.block_count);
+                                         }),
+                          vec.end());
+                vec.push_back(cseg);
+            }
+            segment_registrations_total.fetch_add(1, std::memory_order_relaxed);
+            SaveStateSnapshot();
+            return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
+        }
+
+        if (method == "POST" && uri == "/v1/segment/unregister") {
+            auto kv = ParseKvLines(body);
+            auto head_opt = BlockKey::FromHex(kv["head_key"]);
+            auto tail_opt = BlockKey::FromHex(kv["tail_key"]);
+            const std::uint32_t slot = FindNodeSlot(kv["node_id"]);
+            if (!head_opt.has_value() || !tail_opt.has_value()) {
+                return BuildHttpResponse(400, "Bad Request", "missing head_key/tail_key\n", keep_alive);
+            }
+            if (slot != 0) {
+                auto& shard = shards[ShardFor(*head_opt)];
+                std::unique_lock<std::shared_mutex> slk(shard.mu);
+                auto it = shard.segments.find(*head_opt);
+                if (it != shard.segments.end()) {
+                    auto& vec = it->second;
+                    vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                             [&](const CompactSegmentLoc& e) {
+                                                 return e.node_slot == slot && e.tail_key == *tail_opt;
+                                             }),
+                              vec.end());
+                    if (vec.empty()) shard.segments.erase(it);
+                }
+            }
+            SaveStateSnapshot();
+            return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
+        }
+
+        if (method == "POST" && uri == "/v1/segment/lookup") {
+            auto kv = ParseKvLines(body);
+            auto head_opt = BlockKey::FromHex(kv["head_key"]);
+            auto tail_opt = BlockKey::FromHex(kv["tail_key"]);
+            const std::uint32_t count =
+                kv.count("block_count") ? static_cast<std::uint32_t>(std::stoul(kv["block_count"])) : 0;
+            if (!head_opt.has_value() || !tail_opt.has_value() || count == 0) {
+                return BuildHttpResponse(400, "Bad Request", "invalid segment lookup\n", keep_alive);
+            }
+            const std::uint64_t now = NowMs();
+            lookups_total.fetch_add(1, std::memory_order_relaxed);
+            MaybePruneExpired(now);
+            auto live_slots = SnapshotLiveNodesBySlot(now);
+
+            const auto& shard = shards[ShardFor(*head_opt)];
+            std::vector<CompactSegmentLoc> hits;
+            {
+                std::shared_lock<std::shared_mutex> slk(shard.mu);
+                auto it = shard.segments.find(*head_opt);
+                if (it != shard.segments.end()) {
+                    for (const auto& e : it->second) {
+                        if (e.expire_ms > now &&
+                            e.block_count == count &&
+                            e.tail_key == *tail_opt &&
+                            live_slots.find(e.node_slot) != live_slots.end()) {
+                            hits.push_back(e);
+                        }
+                    }
+                }
+            }
+            std::sort(hits.begin(), hits.end(),
+                      [&live_slots](const CompactSegmentLoc& a, const CompactSegmentLoc& b) {
+                          return live_slots[a.node_slot].load_factor <
+                                 live_slots[b.node_slot].load_factor;
+                      });
+
+            std::ostringstream out;
+            for (const auto& h : hits) {
+                const auto& ns = live_slots[h.node_slot];
+                out << ns.node_id << "|" << ns.endpoint << "|" << static_cast<int>(h.tier) << "|"
+                    << h.base_remote_addr << "|" << h.rkey << "|" << h.per_block_bytes << "|"
+                    << h.block_count << "|" << h.stride_bytes << "\n";
+            }
+            return BuildHttpResponse(200, "OK", out.str(), keep_alive);
         }
 
         if (method == "POST" && uri == "/v1/block/unregister") {
@@ -545,17 +855,7 @@ struct ClusterDirectoryServer::Impl {
             if (!key_opt.has_value() || node_id.empty()) {
                 return BuildHttpResponse(400, "Bad Request", "missing key or node_id\n", keep_alive);
             }
-            std::shared_ptr<NodeEntry> ne;
-            {
-                std::shared_lock<std::shared_mutex> slk(nodes_mu);
-                auto it = nodes.find(node_id);
-                if (it != nodes.end()) ne = it->second;
-            }
-            if (ne) {
-                std::lock_guard<std::mutex> elk(ne->entry_mu);
-                ne->blocks.erase(*key_opt);
-            }
-            RemoveNodeBlocksFromShards(node_id, {*key_opt});
+            RemoveNodeBlocksFromShards(FindNodeSlot(node_id), {*key_opt});
             SaveStateSnapshot();
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
@@ -573,22 +873,12 @@ struct ClusterDirectoryServer::Impl {
                     keys.push_back(*k);
                 }
             }
-            std::shared_ptr<NodeEntry> ne;
-            {
-                std::shared_lock<std::shared_mutex> slk(nodes_mu);
-                auto it = nodes.find(node_id);
-                if (it != nodes.end()) ne = it->second;
-            }
-            if (ne) {
-                std::lock_guard<std::mutex> elk(ne->entry_mu);
-                for (const auto& k : keys) ne->blocks.erase(k);
-            }
-            RemoveNodeBlocksFromShards(node_id, keys);
+            RemoveNodeBlocksFromShards(FindNodeSlot(node_id), keys);
             SaveStateSnapshot();
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
 
-        // Pure shared-lock 64-shard concurrent read path!
+        // Pure shared-lock 64-shard concurrent read path over 32-byte CompactReplicaLoc!
         if (method == "POST" && uri == "/v1/block/lookup") {
             const auto hex_keys = ParseLines(body);
             const std::uint64_t now = NowMs();
@@ -596,17 +886,7 @@ struct ClusterDirectoryServer::Impl {
             const std::uint64_t rr = rr_counter.fetch_add(1, std::memory_order_relaxed);
             MaybePruneExpired(now);
 
-            // Snapshot live node load factors once under shared_lock (flat locking!).
-            std::unordered_map<std::string, double> live_loads;
-            {
-                std::shared_lock<std::shared_mutex> nlk(nodes_mu);
-                live_loads.reserve(nodes.size());
-                for (const auto& [nid, entry] : nodes) {
-                    if (entry->expire_ms.load(std::memory_order_relaxed) > now) {
-                        live_loads.emplace(nid, entry->load_factor.load(std::memory_order_relaxed));
-                    }
-                }
-            }
+            auto live_slots = SnapshotLiveNodesBySlot(now);
 
             std::ostringstream out;
             for (const auto& h : hex_keys) {
@@ -616,14 +896,15 @@ struct ClusterDirectoryServer::Impl {
                     continue;
                 }
                 const auto& shard = shards[ShardFor(*key_opt)];
-                std::vector<RemoteBlockLocation> live_locs;
+                std::vector<CompactReplicaLoc> live_locs;
                 {
                     std::shared_lock<std::shared_mutex> slk(shard.mu);
                     auto bit = shard.index.find(*key_opt);
                     if (bit != shard.index.end()) {
                         live_locs.reserve(bit->second.size());
                         for (const auto& loc : bit->second) {
-                            if (loc.expire_ms > now && live_loads.find(loc.node_id) != live_loads.end()) {
+                            if (loc.expire_ms > now &&
+                                live_slots.find(loc.node_slot) != live_slots.end()) {
                                 live_locs.push_back(loc);
                             }
                         }
@@ -634,22 +915,24 @@ struct ClusterDirectoryServer::Impl {
                     continue;
                 }
 
-                std::vector<const RemoteBlockLocation*> ordered;
+                std::vector<const CompactReplicaLoc*> ordered;
                 ordered.reserve(live_locs.size());
                 for (std::size_t i = 0; i < live_locs.size(); ++i) {
                     ordered.push_back(&live_locs[(i + rr) % live_locs.size()]);
                 }
                 std::stable_sort(ordered.begin(), ordered.end(),
-                                 [&live_loads](const RemoteBlockLocation* a,
-                                               const RemoteBlockLocation* b) {
-                                     return live_loads[a->node_id] < live_loads[b->node_id];
+                                 [&live_slots](const CompactReplicaLoc* a,
+                                               const CompactReplicaLoc* b) {
+                                     return live_slots[a->node_slot].load_factor <
+                                            live_slots[b->node_slot].load_factor;
                                  });
 
                 bool first = true;
                 for (const auto* loc : ordered) {
+                    const auto& ns = live_slots[loc->node_slot];
                     if (!first) out << ";";
                     first = false;
-                    out << loc->node_id << "|" << loc->endpoint << "|"
+                    out << ns.node_id << "|" << ns.endpoint << "|"
                         << static_cast<int>(loc->tier) << "|" << loc->remote_addr << "|"
                         << loc->rkey << "|" << loc->byte_length;
                 }
@@ -658,6 +941,7 @@ struct ClusterDirectoryServer::Impl {
             return BuildHttpResponse(200, "OK", out.str(), keep_alive);
         }
 
+        // O(|prefix_keys|) shard-probing route path (no per-node reverse hash table needed!).
         if (method == "POST" && uri == "/v1/route") {
             const auto hex_keys = ParseLines(body);
             std::vector<BlockKey> prefix_keys;
@@ -670,46 +954,91 @@ struct ClusterDirectoryServer::Impl {
 
             const std::uint64_t now = NowMs();
             MaybePruneExpired(now, /*force=*/true);
+            auto live_slots = SnapshotLiveNodesBySlot(now);
+            if (live_slots.empty()) {
+                return BuildHttpResponse(503, "Service Unavailable", "no live nodes\n", keep_alive);
+            }
 
-            std::vector<std::shared_ptr<NodeEntry>> live_nodes;
-            {
-                std::shared_lock<std::shared_mutex> nlk(nodes_mu);
-                live_nodes.reserve(nodes.size());
-                for (const auto& [_, entry] : nodes) {
-                    if (entry->expire_ms.load(std::memory_order_relaxed) > now) {
-                        live_nodes.push_back(entry);
+            struct PrefixTrack {
+                std::size_t hits = 0;
+                double affinity = 0.0;
+                bool active = true;  // Contiguous prefix chain still unbroken
+            };
+            std::unordered_map<std::uint32_t, PrefixTrack> tracks;
+            tracks.reserve(live_slots.size());
+            for (const auto& [slot, _] : live_slots) {
+                tracks.emplace(slot, PrefixTrack{});
+            }
+
+            for (std::size_t step = 0; step < prefix_keys.size(); ++step) {
+                const BlockKey& k = prefix_keys[step];
+                const auto& shard = shards[ShardFor(k)];
+                std::unordered_map<std::uint32_t, Tier> step_holders;
+                {
+                    std::shared_lock<std::shared_mutex> slk(shard.mu);
+                    auto bit = shard.index.find(k);
+                    if (bit != shard.index.end()) {
+                        for (const auto& loc : bit->second) {
+                            if (loc.expire_ms > now) {
+                                step_holders[loc.node_slot] = loc.tier;
+                            }
+                        }
+                    }
+                    // Also credit contiguous prefix segments starting at step 0!
+                    if (step == 0 && prefix_keys.size() > 1) {
+                        auto sit = shard.segments.find(k);
+                        if (sit != shard.segments.end()) {
+                            for (const auto& seg : sit->second) {
+                                if (seg.expire_ms > now &&
+                                    seg.block_count <= prefix_keys.size() &&
+                                    prefix_keys[seg.block_count - 1] == seg.tail_key) {
+                                    auto tit = tracks.find(seg.node_slot);
+                                    if (tit != tracks.end() && tit->second.hits < seg.block_count) {
+                                        const double w =
+                                            (seg.tier == Tier::kL1Memory || seg.tier == Tier::kShmL1)
+                                                ? 2.0
+                                                : (seg.tier == Tier::kL2Nvme ? 1.0 : 0.3);
+                                        tit->second.hits = seg.block_count;
+                                        tit->second.affinity = w * seg.block_count;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-            }
-            if (live_nodes.empty()) {
-                return BuildHttpResponse(503, "Service Unavailable", "no live nodes\n", keep_alive);
+
+                bool any_active = false;
+                for (auto& [slot, tr] : tracks) {
+                    if (!tr.active) continue;
+                    if (tr.hits > step) {
+                        // Already credited via PrefixSegment!
+                        any_active = true;
+                        continue;
+                    }
+                    auto hit = step_holders.find(slot);
+                    if (hit == step_holders.end()) {
+                        tr.active = false;
+                        continue;
+                    }
+                    ++tr.hits;
+                    if (hit->second == Tier::kL1Memory || hit->second == Tier::kShmL1) tr.affinity += 2.0;
+                    else if (hit->second == Tier::kL2Nvme) tr.affinity += 1.0;
+                    else tr.affinity += 0.3;
+                    any_active = true;
+                }
+                if (!any_active) break;
             }
 
             bool has_best = false;
             RoutingDecision best;
-            for (const auto& nentry : live_nodes) {
-                std::size_t hits = 0;
-                double affinity = 0.0;
-                std::string ep;
-                {
-                    std::lock_guard<std::mutex> elk(nentry->entry_mu);
-                    ep = nentry->endpoint;
-                    for (const auto& k : prefix_keys) {
-                        auto it = nentry->blocks.find(k);
-                        if (it == nentry->blocks.end()) break;
-                        ++hits;
-                        if (it->second == Tier::kL1Memory || it->second == Tier::kShmL1) affinity += 2.0;
-                        else if (it->second == Tier::kL2Nvme) affinity += 1.0;
-                        else affinity += 0.3;
-                    }
-                }
-                const double load = nentry->load_factor.load(std::memory_order_relaxed);
-                const double score = affinity - cfg.router_load_penalty_weight * load;
+            for (const auto& [slot, snap] : live_slots) {
+                const auto& tr = tracks[slot];
+                const double score = tr.affinity - cfg.router_load_penalty_weight * snap.load_factor;
                 if (!has_best || score > best.score) {
                     has_best = true;
-                    best.node_id = nentry->node_id;
-                    best.endpoint = std::move(ep);
-                    best.estimated_prefix_hits = hits;
+                    best.node_id = snap.node_id;
+                    best.endpoint = snap.endpoint;
+                    best.estimated_prefix_hits = tr.hits;
                     best.score = score;
                 }
             }

@@ -201,6 +201,14 @@ class KVCacheClient:
             ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.c_size_t
         ]
+        self._lib.kvcache_c_put_prefix_segment.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_size_t
+        ]
+        self._lib.kvcache_c_get_prefix_segment.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)
+        ]
 
         self._handle = ctypes.c_void_p()
         if dsl is not None or use_env:
@@ -540,6 +548,38 @@ class KVCacheClient:
         )
         if rc != 0:
             raise RuntimeError(f"kvcache_c_push_paged_tensors failed with code {rc}")
+
+    def put_prefix_segment(self, keys: List[bytes], equal_blocks: List[bytes]) -> None:
+        if not keys:
+            return
+        if len(keys) != len(equal_blocks):
+            raise ValueError("keys and equal_blocks length mismatch")
+        blk_len = len(equal_blocks[0])
+        if any(len(b) != blk_len for b in equal_blocks):
+            raise ValueError("put_prefix_segment requires equal-length block payloads")
+        packed_k = b"".join(keys)
+        packed_v = b"".join(equal_blocks)
+        k_arr = (ctypes.c_uint8 * len(packed_k)).from_buffer_copy(packed_k)
+        rc = self._lib.kvcache_c_put_prefix_segment(
+            self._handle, k_arr, len(keys), packed_v, blk_len
+        )
+        if rc != 0:
+            raise RuntimeError(f"kvcache_c_put_prefix_segment failed with code {rc}")
+
+    def get_prefix_segment(self, keys: List[bytes], per_block_bytes: int) -> List[bytes]:
+        if not keys:
+            return []
+        packed_k = b"".join(keys)
+        k_arr = (ctypes.c_uint8 * len(packed_k)).from_buffer_copy(packed_k)
+        out_buf = ctypes.create_string_buffer(len(keys) * per_block_bytes)
+        hits = ctypes.c_size_t(0)
+        rc = self._lib.kvcache_c_get_prefix_segment(
+            self._handle, k_arr, len(keys), out_buf, per_block_bytes, ctypes.byref(hits)
+        )
+        if rc != 0:
+            raise RuntimeError(f"kvcache_c_get_prefix_segment failed with code {rc}")
+        raw = out_buf.raw
+        return [raw[i * per_block_bytes : (i + 1) * per_block_bytes] for i in range(hits.value)]
 
 
 def open_client(dsl: Optional[str] = None, lib_path: Optional[Path] = None) -> KVCacheClient:

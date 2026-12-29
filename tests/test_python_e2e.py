@@ -301,6 +301,63 @@ class TestKVCachePythonE2E(unittest.TestCase):
             for i in range(4):
                 self.assertEqual(sgl_out.read_page(3 - i), prefill_k.read_page(src_bids[i]))
 
+    def test_v5_sharded_masters_and_prefix_segments(self):
+        """Verifies `|`-sharded multi-master topology and 16-block compressed PrefixSegment via Python."""
+        lib_path = resolve_lib_path()
+        master_bin = (lib_path.parent if lib_path else (ROOT / "build")) / "kvcache_master"
+        procs = []
+        ports = []
+        for _ in range(2):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                ports.append(s.getsockname()[1])
+
+        try:
+            for p in ports:
+                procs.append(
+                    subprocess.Popen(
+                        [str(master_bin), f"--listen=127.0.0.1:{p}", "--lease-ttl-ms=15000"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+                )
+            for p in ports:
+                for _ in range(40):
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{p}/healthz", timeout=1) as r:
+                            if r.status == 200:
+                                break
+                    except Exception:
+                        time.sleep(0.05)
+
+            sharded_topo = f"http://127.0.0.1:{ports[0]}|http://127.0.0.1:{ports[1]}"
+            with open_client(
+                f"memory=16MiB;node_id=py-seg-p;transport=rdma;master={sharded_topo}",
+                lib_path=lib_path,
+            ) as prefill, open_client(
+                f"memory=16MiB;node_id=py-seg-d;transport=rdma;master={sharded_topo}",
+                lib_path=lib_path,
+            ) as decode:
+                keys = []
+                blocks = []
+                parent = None
+                for i in range(16):
+                    k = prefill.compute_prefix_key(
+                        "ns-seg", "deepseek-r1", "bf16", [i * 4 + j for j in range(4)], parent
+                    )
+                    keys.append(k)
+                    parent = k
+                    blocks.append(bytes([0x30 + i]) * 4096)
+
+                prefill.put_prefix_segment(keys, blocks)
+                fetched = decode.get_prefix_segment(keys, 4096)
+                self.assertEqual(len(fetched), 16)
+                self.assertEqual(fetched, blocks)
+        finally:
+            for proc in procs:
+                proc.terminate()
+                proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

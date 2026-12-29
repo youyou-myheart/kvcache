@@ -40,8 +40,11 @@ struct ClientOptions {
     std::string s3_access_key;
     std::string s3_secret_key;
 
-    // Optional distributed coordinator endpoint(s): "http://m1:9200[,http://m2:9200]".
-    // Automatically starts local P2P server, heartbeats, and hotspot diffusion!
+    // Optional distributed coordinator endpoint(s):
+    //   - Single master:        "http://m1:9200"
+    //   - HA replica pair:      "http://m1:9200,http://m2:9200"
+    //   - Sharded HA cluster:   "http://s0a:9200,http://s0b:9200|http://s1a:9200,http://s1b:9200"
+    // Automatically partitions directory traffic across shards via 128-vnode consistent hashing!
     std::string master;
     std::string p2p_bind_host = "127.0.0.1";
     std::uint16_t p2p_bind_port = 0;
@@ -95,6 +98,11 @@ public:
     Status Put(std::string_view key, std::span<const std::byte> data);
     Status PutStr(std::string_view key, std::string_view value);
     Status BatchPutStr(std::span<const std::pair<std::string_view, std::string_view>> kvs);
+
+    // Contiguous Prefix Segment Put/Get: packs `kvs` (equal-length blocks) into one contiguous
+    // slab and registers ONE single compressed PrefixSegment record on kvcache_master!
+    Status PutPrefixSegmentStr(std::span<const std::pair<std::string_view, std::string_view>> kvs);
+    std::vector<StatusOr<std::string>> GetPrefixSegmentStr(std::span<const std::string_view> keys);
 
     StatusOr<std::vector<std::byte>> Get(std::string_view key, Tier* out_tier = nullptr);
     StatusOr<std::string> GetStr(std::string_view key, Tier* out_tier = nullptr);

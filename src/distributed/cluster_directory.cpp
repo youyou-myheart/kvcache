@@ -47,6 +47,66 @@ public:
         return Status::Ok();
     }
 
+    Status RegisterPrefixSegment(const PrefixSegmentRegistration& seg,
+                                 std::uint32_t lease_ttl_ms) override {
+        if (seg.block_count == 0 || seg.stride_bytes == 0) {
+            return Status::InvalidArgument("invalid PrefixSegmentRegistration count/stride");
+        }
+        const std::uint64_t now = NowMs();
+        auto& shard = shards_[ShardFor(seg.head_key)];
+        std::unique_lock<std::shared_mutex> lock(shard.mu);
+        auto& list = shard.segments[seg.head_key];
+        list.erase(std::remove_if(list.begin(), list.end(),
+                                  [&](const PrefixSegmentRegistration& e) {
+                                      return e.base_loc.expire_ms <= now ||
+                                             (e.base_loc.node_id == seg.base_loc.node_id &&
+                                              e.tail_key == seg.tail_key &&
+                                              e.block_count == seg.block_count);
+                                  }),
+                   list.end());
+        PrefixSegmentRegistration copy = seg;
+        copy.base_loc.expire_ms = now + lease_ttl_ms;
+        list.push_back(std::move(copy));
+        return Status::Ok();
+    }
+
+    Status UnregisterPrefixSegment(const BlockKey& head_key,
+                                   const BlockKey& tail_key,
+                                   const std::string& node_id) override {
+        auto& shard = shards_[ShardFor(head_key)];
+        std::unique_lock<std::shared_mutex> lock(shard.mu);
+        auto it = shard.segments.find(head_key);
+        if (it == shard.segments.end()) return Status::Ok();
+        auto& list = it->second;
+        list.erase(std::remove_if(list.begin(), list.end(),
+                                  [&](const PrefixSegmentRegistration& e) {
+                                      return e.base_loc.node_id == node_id && e.tail_key == tail_key;
+                                  }),
+                   list.end());
+        if (list.empty()) shard.segments.erase(it);
+        return Status::Ok();
+    }
+
+    StatusOr<std::vector<PrefixSegmentRegistration>> LookupPrefixSegment(
+        const BlockKey& head_key,
+        const BlockKey& tail_key,
+        std::uint32_t block_count) override {
+        const std::uint64_t now = NowMs();
+        auto& shard = shards_[ShardFor(head_key)];
+        std::shared_lock<std::shared_mutex> lock(shard.mu);
+        auto it = shard.segments.find(head_key);
+        if (it == shard.segments.end()) return std::vector<PrefixSegmentRegistration>{};
+        std::vector<PrefixSegmentRegistration> out;
+        for (const auto& e : it->second) {
+            if (e.base_loc.expire_ms > now &&
+                e.tail_key == tail_key &&
+                e.block_count == block_count) {
+                out.push_back(e);
+            }
+        }
+        return out;
+    }
+
     Status UnregisterBlock(const BlockKey& key, const std::string& node_id) override {
         return BatchUnregisterBlocks({&key, 1}, node_id);
     }
@@ -89,6 +149,7 @@ private:
     struct Shard {
         mutable std::shared_mutex mu;
         std::unordered_map<BlockKey, std::vector<RemoteBlockLocation>, BlockKeyHash> table;
+        std::unordered_map<BlockKey, std::vector<PrefixSegmentRegistration>, BlockKeyHash> segments;
     };
 
     static constexpr std::size_t kNumShards = 64;

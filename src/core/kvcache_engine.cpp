@@ -227,6 +227,8 @@ struct KVCacheEngine::Impl {
     std::atomic<std::uint64_t> l3_batch_flushes{0};
     std::atomic<std::uint64_t> l3_coalesced_gets{0};
     std::atomic<std::uint64_t> dir_batch_registrations{0};
+    std::atomic<std::uint64_t> dir_segment_registrations{0};
+    std::atomic<std::uint64_t> peer_segment_hits{0};
     std::atomic<std::uint64_t> p2p_pushes{0};
     std::atomic<std::uint64_t> p2p_direct_target_writes{0};
     std::atomic<std::uint64_t> write_dropped{0};
@@ -700,14 +702,30 @@ StatusOr<MatchResult> KVCacheEngine::MatchPrefix(
     if (idx < prefix_keys.size()) {
         std::vector<bool> peer_hit(prefix_keys.size() - idx, false);
         if (opts.allow_peer_p2p && impl_->cluster_dir && impl_->p2p) {
-            auto batch_or = impl_->cluster_dir->BatchLookup(prefix_keys.subspan(idx));
-            if (batch_or.ok()) {
-                const auto& lists = batch_or.value();
-                for (std::size_t i = 0; i < lists.size() && i < peer_hit.size(); ++i) {
-                    for (const auto& loc : lists[i]) {
-                        if (loc.node_id != impl_->config.node_id) {
-                            peer_hit[i] = true;
+            if (idx == 0 && prefix_keys.size() > 1) {
+                auto segs_or = impl_->cluster_dir->LookupPrefixSegment(
+                    prefix_keys.front(),
+                    prefix_keys.back(),
+                    static_cast<std::uint32_t>(prefix_keys.size()));
+                if (segs_or.ok()) {
+                    for (const auto& seg : segs_or.value()) {
+                        if (seg.base_loc.node_id != impl_->config.node_id) {
+                            std::fill(peer_hit.begin(), peer_hit.end(), true);
                             break;
+                        }
+                    }
+                }
+            }
+            if (!peer_hit.front()) {
+                auto batch_or = impl_->cluster_dir->BatchLookup(prefix_keys.subspan(idx));
+                if (batch_or.ok()) {
+                    const auto& lists = batch_or.value();
+                    for (std::size_t i = 0; i < lists.size() && i < peer_hit.size(); ++i) {
+                        for (const auto& loc : lists[i]) {
+                            if (loc.node_id != impl_->config.node_id) {
+                                peer_hit[i] = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1072,6 +1090,140 @@ Status KVCacheEngine::BatchPut(std::span<const PutItem> items) {
     return Status::Ok();
 }
 
+Status KVCacheEngine::PutPrefixSegment(std::span<const BlockKey> keys,
+                                       std::span<const BufferHandle> equal_sized_blocks,
+                                       const PutOptions& opts) {
+    if (keys.empty()) return Status::Ok();
+    if (keys.size() != equal_sized_blocks.size()) {
+        return Status::InvalidArgument("PutPrefixSegment keys.size() != blocks.size()");
+    }
+    const std::size_t block_bytes = equal_sized_blocks[0].size();
+    if (block_bytes == 0) {
+        return Status::InvalidArgument("PutPrefixSegment block cannot be empty");
+    }
+    for (const auto& b : equal_sized_blocks) {
+        if (b.size() != block_bytes) {
+            return Status::InvalidArgument("PutPrefixSegment requires equal-sized blocks");
+        }
+    }
+    if (keys.size() == 1) {
+        return Put(keys[0], equal_sized_blocks[0], opts);
+    }
+
+    const std::size_t total_bytes = keys.size() * block_bytes;
+    auto seg_slab_or = impl_->slab_pool->Allocate(total_bytes);
+    if (!seg_slab_or.ok()) return seg_slab_or.status();
+    BufferHandle seg_slab = std::move(seg_slab_or).value();
+
+    std::vector<PendingTask> tasks;
+    tasks.reserve(keys.size());
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        std::memcpy(seg_slab.data() + i * block_bytes,
+                    equal_sized_blocks[i].data(),
+                    block_bytes);
+        BufferHandle slice = seg_slab.Slice(i * block_bytes, block_bytes);
+        impl_->neg_cache->Erase(keys[i]);
+        impl_->l1->Put(keys[i], slice, opts.priority);
+        if (impl_->shm_l1) (void)impl_->shm_l1->Put(keys[i], slice);
+        tasks.push_back({keys[i], std::move(slice), opts});
+    }
+
+    // Register ONE single Merkle-committed PrefixSegment record on kvcache_master!
+    if (impl_->cluster_dir && impl_->p2p) {
+        PrefixSegmentRegistration seg_reg;
+        seg_reg.head_key = keys.front();
+        seg_reg.tail_key = keys.back();
+        seg_reg.block_count = static_cast<std::uint32_t>(keys.size());
+        seg_reg.stride_bytes = static_cast<std::uint32_t>(block_bytes);
+        seg_reg.base_loc = impl_->MakeLocalLocation(seg_slab.Slice(0, block_bytes));
+        if (impl_->cluster_dir->RegisterPrefixSegment(
+                seg_reg, impl_->config.cluster_lease_ttl_ms).ok()) {
+            impl_->dir_segment_registrations.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    if (impl_->config.write_policy == WritePolicy::kAsyncWriteBehind) {
+        if (impl_->l2_pool) impl_->l2_pool->EnqueueBatch(tasks);
+        if (impl_->l3_pool) impl_->l3_pool->EnqueueBatch(std::move(tasks));
+    } else if (impl_->config.write_policy == WritePolicy::kSyncWriteThrough) {
+        for (const auto& t : tasks) impl_->WriteL2(t.key, t.buffer);
+        impl_->WriteL3Batch(std::move(tasks));
+    }
+    return Status::Ok();
+}
+
+std::vector<GetResult> KVCacheEngine::GetPrefixSegment(
+    std::span<const BlockKey> keys, const RequestOptions& opts) {
+    if (keys.empty()) return {};
+    if (keys.size() == 1) return {Get(keys[0], opts)};
+
+    // Fast path 1: check if entire segment is already resident in local L1 DRAM.
+    std::vector<GetResult> local_hits;
+    local_hits.reserve(keys.size());
+    bool all_l1 = true;
+    for (const auto& k : keys) {
+        if (auto h = impl_->l1->Get(k); h.has_value()) {
+            local_hits.push_back({Status::Ok(), Tier::kL1Memory, std::move(*h)});
+        } else {
+            all_l1 = false;
+            break;
+        }
+    }
+    if (all_l1) {
+        impl_->l1_hits.fetch_add(keys.size(), std::memory_order_relaxed);
+        return local_hits;
+    }
+
+    // Fast path 2: 1-RPC PrefixSegment lookup + 1-DMA contiguous segment read!
+    if (opts.allow_peer_p2p && impl_->cluster_dir && impl_->p2p) {
+        auto segs_or = impl_->cluster_dir->LookupPrefixSegment(
+            keys.front(),
+            keys.back(),
+            static_cast<std::uint32_t>(keys.size()));
+        if (segs_or.ok()) {
+            for (const auto& seg : segs_or.value()) {
+                if (seg.base_loc.node_id == impl_->config.node_id) continue;
+                const std::size_t stride = seg.stride_bytes;
+                const std::size_t per_blk =
+                    seg.base_loc.byte_length > 0 ? seg.base_loc.byte_length : stride;
+                const std::size_t total_bytes = keys.size() * stride;
+                if (total_bytes == 0 || per_blk > stride) continue;
+
+                auto dst_or = impl_->slab_pool->Allocate(total_bytes);
+                if (!dst_or.ok()) break;
+                BufferHandle dst_slab = std::move(dst_or).value();
+
+                if (impl_->p2p->FetchRemoteSegment(
+                        seg.base_loc, keys.front(), total_bytes, dst_slab).ok()) {
+                    std::vector<GetResult> out;
+                    out.reserve(keys.size());
+                    for (std::size_t i = 0; i < keys.size(); ++i) {
+                        BufferHandle slice = dst_slab.Slice(i * stride, per_blk);
+                        if (impl_->config.pipeline.promote_on_peer_hit_to_l1) {
+                            impl_->l1->Put(keys[i], slice, opts.priority);
+                        }
+                        out.push_back({Status::Ok(), Tier::kPeerL1, std::move(slice)});
+                    }
+                    if (impl_->config.pipeline.promote_on_peer_hit_to_l1) {
+                        PrefixSegmentRegistration replica_seg = seg;
+                        replica_seg.base_loc = impl_->MakeLocalLocation(dst_slab.Slice(0, per_blk));
+                        if (impl_->cluster_dir->RegisterPrefixSegment(
+                                replica_seg, impl_->config.cluster_lease_ttl_ms).ok()) {
+                            impl_->dir_segment_registrations.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    impl_->peer_segment_hits.fetch_add(1, std::memory_order_relaxed);
+                    impl_->peer_p2p_hits.fetch_add(keys.size(), std::memory_order_relaxed);
+                    return out;
+                }
+            }
+        }
+    }
+
+    // Fallback: tier-coalesced per-block BatchGet (L1 -> Peer P2P -> L2 -> L3).
+    return BatchGet(keys, opts);
+}
+
 std::future<Status> KVCacheEngine::PrefetchAsync(
     std::vector<BlockKey> keys, const RequestOptions& opts) {
     return std::async(std::launch::async, [this, keys = std::move(keys), opts]() -> Status {
@@ -1225,6 +1377,8 @@ EngineStats KVCacheEngine::Stats() const {
     s.l3_batch_flushes = impl_->l3_batch_flushes.load(std::memory_order_relaxed);
     s.l3_coalesced_gets = impl_->l3_coalesced_gets.load(std::memory_order_relaxed);
     s.dir_batch_registrations = impl_->dir_batch_registrations.load(std::memory_order_relaxed);
+    s.dir_segment_registrations = impl_->dir_segment_registrations.load(std::memory_order_relaxed);
+    s.peer_segment_hits = impl_->peer_segment_hits.load(std::memory_order_relaxed);
     s.p2p_pushes = impl_->p2p_pushes.load(std::memory_order_relaxed);
     s.p2p_direct_target_writes = impl_->p2p_direct_target_writes.load(std::memory_order_relaxed);
     s.rdma_registered_slabs = impl_->slab_pool ? impl_->slab_pool->RegisteredRdmaSlabCount() : 0;

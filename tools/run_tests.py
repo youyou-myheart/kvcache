@@ -137,6 +137,7 @@ def main() -> int:
         results.append(run_case("turnkey_client_and_gaps", [str(build_dir / "kvcache_gaps_test")], log_dir))
         results.append(run_case("v3_ops_and_coalescing", [str(build_dir / "kvcache_v3_test")], log_dir))
         results.append(run_case("v4_mooncake_parity", [str(build_dir / "kvcache_v4_test")], log_dir))
+        results.append(run_case("v5_sharded_1000node_scale", [str(build_dir / "kvcache_v5_test")], log_dir))
 
     # Skip Python ctypes under sanitizers because system python3 does not preload sanitizer runtime.
     if args.suite in ("python", "all") and args.sanitizer == "none":

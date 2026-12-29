@@ -46,7 +46,7 @@ def wait_http_ok(url: str, timeout_sec: float = 5.0) -> bool:
     return False
 
 
-def cmd_up(build_dir: Path, root: Path) -> int:
+def cmd_up(build_dir: Path, root: Path, num_shards: int = 2, num_replicas: int = 2) -> int:
     master_bin = build_dir / "kvcache_master"
     if not master_bin.exists():
         print(f"Missing {master_bin}; build project first.", file=sys.stderr)
@@ -59,34 +59,50 @@ def cmd_up(build_dir: Path, root: Path) -> int:
     data_dir.mkdir(exist_ok=True)
 
     masters = []
-    for idx in (1, 2):
-        port = pick_free_port()
-        state_file = data_dir / f"master_{idx}.state"
-        log_file = (logs_dir / f"master_{idx}.log").open("a")
-        proc = subprocess.Popen(
-            [
-                str(master_bin),
-                f"--listen=127.0.0.1:{port}",
-                "--lease-ttl-ms=15000",
-                f"--state-file={state_file}",
-            ],
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-        )
-        ep = f"http://127.0.0.1:{port}"
-        if not wait_http_ok(f"{ep}/healthz"):
-            print(f"Master {idx} failed health check on {ep}", file=sys.stderr)
-            return 1
-        masters.append({"id": f"master-{idx}", "pid": proc.pid, "endpoint": ep, "state_file": str(state_file)})
+    shard_groups = []
+    for s in range(num_shards):
+        rep_eps = []
+        for r in range(num_replicas):
+            port = pick_free_port()
+            mid = f"master-s{s}-r{r}"
+            state_file = data_dir / f"{mid}.state"
+            log_file = (logs_dir / f"{mid}.log").open("a")
+            proc = subprocess.Popen(
+                [
+                    str(master_bin),
+                    f"--listen=127.0.0.1:{port}",
+                    "--lease-ttl-ms=15000",
+                    f"--state-file={state_file}",
+                ],
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+            )
+            ep = f"http://127.0.0.1:{port}"
+            if not wait_http_ok(f"{ep}/healthz"):
+                print(f"{mid} failed health check on {ep}", file=sys.stderr)
+                return 1
+            masters.append({
+                "id": mid,
+                "shard": s,
+                "replica": r,
+                "pid": proc.pid,
+                "endpoint": ep,
+                "state_file": str(state_file),
+            })
+            rep_eps.append(ep)
+        shard_groups.append(",".join(rep_eps))
 
+    topology = "|".join(shard_groups)
     info = {
         "build_dir": str(build_dir.resolve()),
+        "num_shards": num_shards,
+        "num_replicas": num_replicas,
         "masters": masters,
-        "ha_master_csv": ",".join(m["endpoint"] for m in masters),
+        "ha_master_csv": topology,
         "l3_fstore_dir": str((data_dir / "fstore_shared").resolve()),
     }
     (root / "cluster.json").write_text(json.dumps(info, indent=2))
-    print(f"Onebox UP: HA masters = {info['ha_master_csv']}")
+    print(f"Onebox UP ({num_shards} shards x {num_replicas} HA replicas): {topology}")
     return 0
 
 
@@ -181,6 +197,8 @@ def main() -> int:
     p_up = sub.add_parser("up")
     p_up.add_argument("--build-dir", type=Path, default=Path("build"))
     p_up.add_argument("--root", type=Path, required=True)
+    p_up.add_argument("--shards", type=int, default=2)
+    p_up.add_argument("--replicas", type=int, default=2)
 
     for name in ("status", "check", "down"):
         p = sub.add_parser(name)
@@ -188,7 +206,7 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.action == "up":
-        return cmd_up(args.build_dir, args.root)
+        return cmd_up(args.build_dir, args.root, args.shards, args.replicas)
     if args.action == "status":
         return cmd_status(args.root)
     if args.action == "check":

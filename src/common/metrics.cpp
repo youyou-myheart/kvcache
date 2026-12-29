@@ -71,7 +71,9 @@ std::string ExportPrometheusMetrics(
         << "# TYPE kvcache_pd_transfers_total counter\n"
         << "kvcache_pd_transfers_total{instance=\"" << instance << "\",op=\"p2p_push\"} " << s.p2p_pushes << "\n"
         << "kvcache_pd_transfers_total{instance=\"" << instance << "\",op=\"direct_target_write\"} " << s.p2p_direct_target_writes << "\n"
-        << "kvcache_pd_transfers_total{instance=\"" << instance << "\",op=\"dir_batch_register\"} " << s.dir_batch_registrations << "\n";
+        << "kvcache_pd_transfers_total{instance=\"" << instance << "\",op=\"dir_batch_register\"} " << s.dir_batch_registrations << "\n"
+        << "kvcache_pd_transfers_total{instance=\"" << instance << "\",op=\"dir_segment_register\"} " << s.dir_segment_registrations << "\n"
+        << "kvcache_pd_transfers_total{instance=\"" << instance << "\",op=\"peer_segment_hit\"} " << s.peer_segment_hits << "\n";
 
     out << "# HELP kvcache_rdma_registered_slabs Slab memory regions currently registered with RDMA PD.\n"
         << "# TYPE kvcache_rdma_registered_slabs gauge\n"

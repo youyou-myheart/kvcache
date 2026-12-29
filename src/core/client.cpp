@@ -479,6 +479,45 @@ Status Client::BatchPutStr(std::span<const std::pair<std::string_view, std::stri
     return engine_->BatchPut(items);
 }
 
+Status Client::PutPrefixSegmentStr(
+    std::span<const std::pair<std::string_view, std::string_view>> kvs) {
+    if (kvs.empty()) return Status::Ok();
+    std::vector<BlockKey> keys;
+    std::vector<BufferHandle> bufs;
+    keys.reserve(kvs.size());
+    bufs.reserve(kvs.size());
+    for (const auto& [k, v] : kvs) {
+        if (v.empty()) return Status::InvalidArgument("PutPrefixSegmentStr value is empty");
+        auto buf_or = engine_->AllocateBuffer(v.size());
+        if (!buf_or.ok()) return buf_or.status();
+        BufferHandle buf = std::move(buf_or).value();
+        std::memcpy(buf.data(), v.data(), v.size());
+        keys.push_back(HashStringToBlockKey(k));
+        bufs.push_back(std::move(buf));
+    }
+    return engine_->PutPrefixSegment(keys, bufs);
+}
+
+std::vector<StatusOr<std::string>> Client::GetPrefixSegmentStr(
+    std::span<const std::string_view> keys) {
+    std::vector<BlockKey> bks;
+    bks.reserve(keys.size());
+    for (auto sv : keys) bks.push_back(HashStringToBlockKey(sv));
+
+    auto res = engine_->GetPrefixSegment(bks);
+    std::vector<StatusOr<std::string>> out;
+    out.reserve(res.size());
+    for (auto& r : res) {
+        if (!r.status.ok()) {
+            out.emplace_back(r.status);
+        } else {
+            out.emplace_back(std::string(
+                reinterpret_cast<const char*>(r.buffer.data()), r.buffer.size()));
+        }
+    }
+    return out;
+}
+
 StatusOr<BufferHandle> Client::GetZeroCopy(std::string_view key, Tier* out_tier) {
     auto res = engine_->Get(HashStringToBlockKey(key));
     if (out_tier) *out_tier = res.source_tier;

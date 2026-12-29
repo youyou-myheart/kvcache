@@ -217,6 +217,8 @@ struct EngineStats {
     std::uint64_t l3_batch_flushes = 0;
     std::uint64_t l3_coalesced_gets = 0;
     std::uint64_t dir_batch_registrations = 0;
+    std::uint64_t dir_segment_registrations = 0;
+    std::uint64_t peer_segment_hits = 0;
     std::uint64_t p2p_pushes = 0;
     std::uint64_t p2p_direct_target_writes = 0;
     std::uint64_t rdma_registered_slabs = 0;

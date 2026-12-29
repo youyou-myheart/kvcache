@@ -31,10 +31,24 @@ struct BlockRegistration {
     RemoteBlockLocation loc;
 };
 
-// Cluster-wide block location directory SPI (in-memory or 64-shard distributed HTTP master).
+// Compressed contiguous prefix segment record: commits to `block_count` contiguous
+// Merkle-chained blocks `[head_key .. tail_key]` stored at `base_loc.remote_addr + i * stride_bytes`.
+// Compresses kvcache_master RAM & registration RPC traffic by 16x-128x at 1000+ node scale!
+struct PrefixSegmentRegistration {
+    BlockKey head_key;
+    BlockKey tail_key;
+    std::uint32_t block_count = 0;
+    std::uint32_t stride_bytes = 0;
+    RemoteBlockLocation base_loc;
+};
+
+// Cluster-wide block location directory SPI (in-memory, single-master, or consistent-hash
+// sharded multi-master cluster `"http://s0a,http://s0b|http://s1a,http://s1b|..."`).
 class IClusterDirectory {
 public:
     virtual ~IClusterDirectory() = default;
+
+    virtual std::size_t NumShards() const noexcept { return 1; }
 
     virtual Status RegisterBlock(const BlockKey& key, const RemoteBlockLocation& loc,
                                  std::uint32_t lease_ttl_ms = 60000) = 0;
@@ -47,6 +61,33 @@ public:
             if (!s.ok() && first_err.ok()) first_err = s;
         }
         return first_err;
+    }
+
+    // Registers an entire contiguous prefix segment (e.g. 32 or 64 blocks) as ONE compact record!
+    virtual Status RegisterPrefixSegment(const PrefixSegmentRegistration& seg,
+                                         std::uint32_t lease_ttl_ms = 60000) {
+        (void)seg;
+        (void)lease_ttl_ms;
+        return Status::NotSupported("RegisterPrefixSegment not supported by this directory");
+    }
+
+    virtual Status UnregisterPrefixSegment(const BlockKey& head_key,
+                                           const BlockKey& tail_key,
+                                           const std::string& node_id) {
+        (void)head_key;
+        (void)tail_key;
+        (void)node_id;
+        return Status::Ok();
+    }
+
+    virtual StatusOr<std::vector<PrefixSegmentRegistration>> LookupPrefixSegment(
+        const BlockKey& head_key,
+        const BlockKey& tail_key,
+        std::uint32_t block_count) {
+        (void)head_key;
+        (void)tail_key;
+        (void)block_count;
+        return std::vector<PrefixSegmentRegistration>{};
     }
 
     virtual Status UnregisterBlock(const BlockKey& key, const std::string& node_id) = 0;
@@ -150,6 +191,23 @@ public:
                                const BlockKey& key,
                                BufferHandle dst,
                                std::size_t* out_len) = 0;
+
+    // Pull Contiguous Segment: Fetches `total_bytes = block_count * stride_bytes` starting at
+    // `base_loc.remote_addr` pinned by `head_key`'s contiguous slab in ONE DMA / stream read!
+    virtual Status FetchRemoteSegment(const RemoteBlockLocation& base_loc,
+                                      const BlockKey& head_key,
+                                      std::size_t total_bytes,
+                                      BufferHandle dst) {
+        RemoteBlockLocation seg_loc = base_loc;
+        seg_loc.byte_length = total_bytes;
+        std::size_t actual = 0;
+        Status s = FetchRemote(seg_loc, head_key, dst, &actual);
+        if (!s.ok()) return s;
+        if (actual < total_bytes) {
+            return Status::IoError("FetchRemoteSegment returned fewer bytes than segment size");
+        }
+        return Status::Ok();
+    }
 
     // P/D Disaggregation Push (Keyed): Prefill pushes block(s) directly into Decode peer's L1 DRAM.
     virtual Status PushRemote(const std::string& peer_endpoint,

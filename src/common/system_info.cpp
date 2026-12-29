@@ -1,6 +1,7 @@
 #include "common/system_info.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <filesystem>
 #include <fstream>
@@ -163,8 +164,10 @@ StatusOr<std::size_t> ParseByteQuotaSpec(
 }
 
 std::string DefaultAutoNodeId() {
+    static std::atomic<std::uint64_t> instance_seq{0};
+    const std::uint64_t seq = instance_seq.fetch_add(1, std::memory_order_relaxed);
     auto host = DetectHostResources();
-    return host.hostname + "-" + std::to_string(::getpid());
+    return host.hostname + "-" + std::to_string(::getpid()) + "-" + std::to_string(seq);
 }
 
 }  // namespace kvcache::internal

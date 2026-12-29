@@ -28,6 +28,7 @@ enum class P2POp : std::uint8_t {
     kGetRange = 2,
     kPushBlock = 3,
     kWriteTarget = 4,
+    kGetSegment = 5,
 };
 
 #pragma pack(push, 1)
@@ -209,13 +210,27 @@ public:
                        BufferHandle dst,
                        std::size_t* out_len) override {
         if (loc.byte_length >= kMultiStreamThreshold && dst.size() >= loc.byte_length) {
-            Status s = FetchMultiStream(loc.endpoint, key, loc.byte_length, dst);
+            Status s = FetchMultiStream(loc.endpoint, key, loc.byte_length, dst, /*segment_mode=*/false);
             if (s.ok()) {
                 if (out_len) *out_len = loc.byte_length;
                 return Status::Ok();
             }
         }
-        return FetchSingleStream(loc.endpoint, key, 0, 0, dst, out_len);
+        return FetchSingleStream(loc.endpoint, key, 0, 0, dst, out_len, /*segment_mode=*/false);
+    }
+
+    Status FetchRemoteSegment(const RemoteBlockLocation& base_loc,
+                              const BlockKey& head_key,
+                              std::size_t total_bytes,
+                              BufferHandle dst) override {
+        if (dst.size() < total_bytes) {
+            return Status::ResourceExhausted("dst buffer smaller than FetchRemoteSegment total_bytes");
+        }
+        if (total_bytes >= kMultiStreamThreshold) {
+            return FetchMultiStream(base_loc.endpoint, head_key, total_bytes, dst, /*segment_mode=*/true);
+        }
+        return FetchSingleStream(
+            base_loc.endpoint, head_key, 0, total_bytes, dst, nullptr, /*segment_mode=*/true);
     }
 
     Status PushRemote(const std::string& peer_endpoint,
@@ -424,7 +439,8 @@ private:
                              std::uint64_t range_off,
                              std::uint64_t range_len,
                              BufferHandle dst,
-                             std::size_t* out_total_len) {
+                             std::size_t* out_total_len,
+                             bool segment_mode) {
         for (int attempt = 0; attempt < 2; ++attempt) {
             bool reused = false;
             int fd = AcquirePooledConn(endpoint, &reused);
@@ -434,7 +450,9 @@ private:
 
             P2PRequestWire req{};
             req.magic = kP2PMagicV4;
-            req.op = static_cast<std::uint8_t>((range_len > 0) ? P2POp::kGetRange : P2POp::kGetFull);
+            req.op = static_cast<std::uint8_t>(
+                segment_mode ? P2POp::kGetSegment
+                             : ((range_len > 0) ? P2POp::kGetRange : P2POp::kGetFull));
             std::memcpy(req.key, key.bytes.data(), 32);
             req.range_offset = range_off;
             req.range_length = range_len;
@@ -474,7 +492,8 @@ private:
     Status FetchMultiStream(const std::string& endpoint,
                             const BlockKey& key,
                             std::size_t total_len,
-                            BufferHandle dst) {
+                            BufferHandle dst,
+                            bool segment_mode) {
         const std::size_t chunk = (total_len + kParallelStreams - 1) / kParallelStreams;
         std::vector<std::future<Status>> futs;
         futs.reserve(kParallelStreams);
@@ -484,9 +503,11 @@ private:
             if (off >= total_len) break;
             const std::size_t len = std::min(chunk, total_len - off);
             BufferHandle sub = dst.Slice(off, len);
-            futs.push_back(std::async(std::launch::async, [this, &endpoint, &key, off, len, sub]() {
-                return FetchSingleStream(endpoint, key, off, len, sub, nullptr);
-            }));
+            futs.push_back(std::async(std::launch::async,
+                                      [this, &endpoint, &key, off, len, sub, segment_mode]() {
+                                          return FetchSingleStream(
+                                              endpoint, key, off, len, sub, nullptr, segment_mode);
+                                      }));
         }
 
         Status first_err = Status::Ok();
@@ -596,10 +617,11 @@ private:
                 continue;
             }
 
-            const std::size_t total = buf_opt->size();
+            const std::size_t total =
+                (op == P2POp::kGetSegment) ? buf_opt->capacity() : buf_opt->size();
             std::size_t off = 0;
             std::size_t len = total;
-            if (op == P2POp::kGetRange) {
+            if (op == P2POp::kGetRange || op == P2POp::kGetSegment) {
                 if (req.range_offset > total || req.range_length > total - req.range_offset) {
                     resp.status = 2;
                     if (!SendExact(client_fd, &resp, sizeof(resp))) break;

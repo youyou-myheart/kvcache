@@ -531,4 +531,64 @@ int kvcache_c_push_paged_tensors(
     return static_cast<int>(st.code());
 }
 
+int kvcache_c_put_prefix_segment(
+    kvcache_engine_t* engine,
+    const uint8_t* packed_keys_32,
+    size_t num_blocks,
+    const void* contiguous_payload,
+    size_t per_block_bytes) {
+    if (!engine) return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    if (num_blocks == 0) return 0;
+    if (!packed_keys_32 || !contiguous_payload || per_block_bytes == 0) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    auto* raw = engine->RawEngine();
+    std::vector<kvcache::BlockKey> keys;
+    std::vector<kvcache::BufferHandle> bufs;
+    keys.reserve(num_blocks);
+    bufs.reserve(num_blocks);
+    const auto* src = static_cast<const std::uint8_t*>(contiguous_payload);
+    for (size_t i = 0; i < num_blocks; ++i) {
+        keys.push_back(KeyFromRaw(packed_keys_32 + i * 32));
+        auto b_or = raw->AllocateBuffer(per_block_bytes);
+        if (!b_or.ok()) return static_cast<int>(b_or.status().code());
+        auto b = std::move(b_or).value();
+        std::memcpy(b.data(), src + i * per_block_bytes, per_block_bytes);
+        bufs.push_back(std::move(b));
+    }
+    return static_cast<int>(raw->PutPrefixSegment(keys, bufs).code());
+}
+
+int kvcache_c_get_prefix_segment(
+    kvcache_engine_t* engine,
+    const uint8_t* packed_keys_32,
+    size_t num_blocks,
+    void* dst_contiguous_payload,
+    size_t per_block_bytes,
+    size_t* out_hit_blocks) {
+    if (!engine || !out_hit_blocks) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    *out_hit_blocks = 0;
+    if (num_blocks == 0) return 0;
+    if (!packed_keys_32 || !dst_contiguous_payload || per_block_bytes == 0) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    std::vector<kvcache::BlockKey> keys;
+    keys.reserve(num_blocks);
+    for (size_t i = 0; i < num_blocks; ++i) {
+        keys.push_back(KeyFromRaw(packed_keys_32 + i * 32));
+    }
+    auto res = engine->RawEngine()->GetPrefixSegment(keys);
+    auto* dst = static_cast<std::uint8_t*>(dst_contiguous_payload);
+    size_t hits = 0;
+    for (size_t i = 0; i < res.size(); ++i) {
+        if (!res[i].status.ok() || res[i].buffer.size() < per_block_bytes) break;
+        std::memcpy(dst + i * per_block_bytes, res[i].buffer.data(), per_block_bytes);
+        ++hits;
+    }
+    *out_hit_blocks = hits;
+    return 0;
+}
+
 }  // extern "C"

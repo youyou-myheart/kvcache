@@ -237,6 +237,7 @@ enum class RdmaWireOp : std::uint8_t {
     kKeyedReadFallback = 2,
     kPushBlock = 3,
     kRdmaWriteTarget = 4,  // One-sided RDMA WRITE into pre-registered target MR
+    kRdmaReadSegment = 5,  // One-sided contiguous PrefixSegment RDMA READ
 };
 
 #pragma pack(push, 1)
@@ -412,13 +413,29 @@ public:
                        BufferHandle dst,
                        std::size_t* out_len) override {
         if (loc.byte_length >= kRdmaMultiStreamThreshold && dst.size() >= loc.byte_length) {
-            Status s = RdmaReadMultiQp(loc, key, dst);
+            Status s = RdmaReadMultiQp(loc, key, dst, /*segment_mode=*/false);
             if (s.ok()) {
                 if (out_len) *out_len = loc.byte_length;
                 return Status::Ok();
             }
         }
-        return RdmaReadSingleQp(loc, key, 0, loc.byte_length, dst, out_len);
+        return RdmaReadSingleQp(loc, key, 0, loc.byte_length, dst, out_len, /*segment_mode=*/false);
+    }
+
+    Status FetchRemoteSegment(const RemoteBlockLocation& base_loc,
+                              const BlockKey& head_key,
+                              std::size_t total_bytes,
+                              BufferHandle dst) override {
+        if (dst.size() < total_bytes) {
+            return Status::ResourceExhausted("dst buffer smaller than RDMA segment total_bytes");
+        }
+        RemoteBlockLocation seg_loc = base_loc;
+        seg_loc.byte_length = total_bytes;
+        if (total_bytes >= kRdmaMultiStreamThreshold) {
+            return RdmaReadMultiQp(seg_loc, head_key, dst, /*segment_mode=*/true);
+        }
+        return RdmaReadSingleQp(
+            seg_loc, head_key, 0, total_bytes, dst, nullptr, /*segment_mode=*/true);
     }
 
     Status PushRemote(const std::string& peer_endpoint,
@@ -647,7 +664,8 @@ private:
                             std::uint64_t slice_off,
                             std::uint64_t slice_len,
                             BufferHandle dst,
-                            std::size_t* out_total_len) {
+                            std::size_t* out_total_len,
+                            bool segment_mode) {
         const bool has_mr = (loc.remote_addr != 0 && loc.rkey != 0);
         for (int attempt = 0; attempt < 2; ++attempt) {
             bool reused = false;
@@ -659,7 +677,9 @@ private:
             RdmaVerbFrame wr{};
             wr.magic = kRdmaMagicV4;
             wr.op = static_cast<std::uint8_t>(
-                has_mr ? RdmaWireOp::kRdmaReadMr : RdmaWireOp::kKeyedReadFallback);
+                segment_mode
+                    ? RdmaWireOp::kRdmaReadSegment
+                    : (has_mr ? RdmaWireOp::kRdmaReadMr : RdmaWireOp::kKeyedReadFallback));
             std::memcpy(wr.key, key.bytes.data(), 32);
             wr.remote_addr = loc.remote_addr;
             wr.rkey = loc.rkey;
@@ -704,7 +724,8 @@ private:
 
     Status RdmaReadMultiQp(const RemoteBlockLocation& loc,
                            const BlockKey& key,
-                           BufferHandle dst) {
+                           BufferHandle dst,
+                           bool segment_mode) {
         const std::size_t total = loc.byte_length;
         const std::size_t chunk = (total + kRdmaParallelQps - 1) / kRdmaParallelQps;
         std::vector<std::future<Status>> futs;
@@ -716,8 +737,9 @@ private:
             const std::size_t len = std::min(chunk, total - off);
             BufferHandle sub = dst.Slice(off, len);
             futs.push_back(std::async(std::launch::async,
-                                      [this, &loc, &key, off, len, sub]() {
-                                          return RdmaReadSingleQp(loc, key, off, len, sub, nullptr);
+                                      [this, &loc, &key, off, len, sub, segment_mode]() {
+                                          return RdmaReadSingleQp(
+                                              loc, key, off, len, sub, nullptr, segment_mode);
                                       }));
         }
 
@@ -824,8 +846,9 @@ private:
                 continue;
             }
 
-            // One-Sided RDMA READ (`kRdmaReadMr`) or fallback (`kKeyedReadFallback`):
-            if (op == RdmaWireOp::kRdmaReadMr) {
+            // One-Sided RDMA READ (`kRdmaReadMr` / `kRdmaReadSegment`) or fallback:
+            if (op == RdmaWireOp::kRdmaReadMr ||
+                (op == RdmaWireOp::kRdmaReadSegment && wr.rkey != 0)) {
                 const std::size_t check_len =
                     wr.length > 0 ? static_cast<std::size_t>(wr.length) : 1;
                 if (!registrar_->ValidateAccess(wr.rkey, wr.remote_addr + wr.offset, check_len)) {
@@ -842,7 +865,8 @@ private:
                 if (!SendExact(cfd, &wc, sizeof(wc))) break;
                 continue;
             }
-            if (op == RdmaWireOp::kRdmaReadMr &&
+            if ((op == RdmaWireOp::kRdmaReadMr ||
+                 (op == RdmaWireOp::kRdmaReadSegment && wr.remote_addr != 0)) &&
                 reinterpret_cast<std::uint64_t>(buf_opt->data()) != wr.remote_addr) {
                 // Slab was evicted and reused for another block (ABA guard).
                 wc.wc_status = 1;
@@ -850,7 +874,8 @@ private:
                 continue;
             }
 
-            const std::size_t total = buf_opt->size();
+            const std::size_t total =
+                (op == RdmaWireOp::kRdmaReadSegment) ? buf_opt->capacity() : buf_opt->size();
             const std::size_t off = static_cast<std::size_t>(wr.offset);
             const std::size_t len =
                 (wr.length > 0) ? static_cast<std::size_t>(wr.length) : (total - off);

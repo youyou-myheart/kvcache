@@ -125,17 +125,39 @@ int main(int argc, char** argv) {
 
     if (cmd == "cluster-status") {
         if (master_url.empty()) {
-            std::cerr << "cluster-status requires --master=URL\n";
+            std::cerr << "cluster-status requires --master=TOPOLOGY\n";
             return 2;
         }
-        const std::string health = HttpGetUrl(master_url, "/healthz");
-        if (health.empty()) {
-            std::cerr << "Failed reaching kvcache_master at " << master_url << "\n";
+        std::istringstream shard_ss(master_url);
+        std::string shard_spec;
+        std::size_t shard_idx = 0;
+        bool any_reachable = false;
+        while (std::getline(shard_ss, shard_spec, '|')) {
+            if (shard_spec.empty()) continue;
+            std::istringstream rep_ss(shard_spec);
+            std::string rep_ep;
+            bool shard_ok = false;
+            while (std::getline(rep_ss, rep_ep, ',')) {
+                const std::string health = HttpGetUrl(rep_ep, "/healthz");
+                if (!health.empty()) {
+                    any_reachable = true;
+                    shard_ok = true;
+                    std::cout << "=== Shard #" << shard_idx << " (" << rep_ep << ") ===\n"
+                              << "Health: " << health
+                              << "--- Live Nodes ---\n" << HttpGetUrl(rep_ep, "/v1/nodes")
+                              << "--- Metrics ---\n" << HttpGetUrl(rep_ep, "/metrics");
+                    break;
+                }
+            }
+            if (!shard_ok) {
+                std::cerr << "Shard #" << shard_idx << " (" << shard_spec << ") UNREACHABLE\n";
+            }
+            ++shard_idx;
+        }
+        if (!any_reachable) {
+            std::cerr << "Failed reaching any kvcache_master shard in " << master_url << "\n";
             return 1;
         }
-        std::cout << "=== Health ===\n" << health
-                  << "=== Live Nodes ===\n" << HttpGetUrl(master_url, "/v1/nodes")
-                  << "=== Metrics ===\n" << HttpGetUrl(master_url, "/metrics");
         return 0;
     }
 

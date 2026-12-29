@@ -57,11 +57,12 @@ DIST_BIN := $(BUILD_DIR)/kvcache_dist_e2e_test
 GAPS_BIN := $(BUILD_DIR)/kvcache_gaps_test
 V3_BIN := $(BUILD_DIR)/kvcache_v3_test
 V4_BIN := $(BUILD_DIR)/kvcache_v4_test
+V5_BIN := $(BUILD_DIR)/kvcache_v5_test
 BENCH_BIN := $(BUILD_DIR)/kvcache_bench
 
 .PHONY: all test bench clean
 
-all: $(LIB_STATIC) $(LIB_CAPI) $(MASTER_BIN) $(CLI_BIN) $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3_BIN) $(V4_BIN) $(BENCH_BIN)
+all: $(LIB_STATIC) $(LIB_CAPI) $(MASTER_BIN) $(CLI_BIN) $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3_BIN) $(V4_BIN) $(V5_BIN) $(BENCH_BIN)
 
 $(BUILD_DIR)/obj/%.o: src/%.cpp
 	@mkdir -p $(dir $@)
@@ -114,11 +115,15 @@ $(V4_BIN): tests/kvcache_v4_mooncake_parity_test.cpp $(LIB_STATIC) $(CAPI_OBJS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_v4_mooncake_parity_test.cpp $(CAPI_OBJS) $(LIB_STATIC) $(LDFLAGS) $(DL_LIBS)
 
+$(V5_BIN): tests/kvcache_v5_sharded_scale_test.cpp $(LIB_STATIC) $(CAPI_OBJS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_v5_sharded_scale_test.cpp $(CAPI_OBJS) $(LIB_STATIC) $(LDFLAGS) $(DL_LIBS)
+
 $(BENCH_BIN): benchmarks/kvcache_bench.cpp $(LIB_STATIC)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ benchmarks/kvcache_bench.cpp $(LIB_STATIC) $(LDFLAGS) $(DL_LIBS)
 
-test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3_BIN) $(V4_BIN)
+test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3_BIN) $(V4_BIN) $(V5_BIN)
 	./$(TEST_BIN)
 	./$(FAULT_BIN)
 	./$(E2E_BIN)
@@ -127,6 +132,7 @@ test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3
 	./$(GAPS_BIN)
 	./$(V3_BIN)
 	./$(V4_BIN)
+	./$(V5_BIN)
 
 bench: $(BENCH_BIN)
 	./$(BENCH_BIN)

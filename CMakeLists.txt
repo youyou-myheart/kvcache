@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(kvcache VERSION 0.4.0 LANGUAGES C CXX)
+project(kvcache VERSION 0.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -122,6 +122,10 @@ if(KVCACHE_BUILD_TESTS)
     add_executable(kvcache_v4_test tests/kvcache_v4_mooncake_parity_test.cpp)
     target_link_libraries(kvcache_v4_test PRIVATE kvcache kvcache_c)
     add_test(NAME kvcache_v4_mooncake_parity_test COMMAND kvcache_v4_test)
+
+    add_executable(kvcache_v5_test tests/kvcache_v5_sharded_scale_test.cpp)
+    target_link_libraries(kvcache_v5_test PRIVATE kvcache kvcache_c)
+    add_test(NAME kvcache_v5_sharded_scale_test COMMAND kvcache_v5_test)
 endif()
 
 if(KVCACHE_BUILD_BENCHMARKS)

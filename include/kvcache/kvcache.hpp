@@ -69,6 +69,19 @@ public:
     Status Put(const BlockKey& key, BufferHandle buffer, const PutOptions& opts = {});
     Status BatchPut(std::span<const PutItem> items);
 
+    // Contiguous Prefix Segment API (1000+-node metadata compression):
+    // Packs `keys.size()` equal-sized blocks into ONE contiguous RDMA-registered slab and
+    // registers ONE single PrefixSegment record `[keys.front() .. keys.back()]` on kvcache_master
+    // (reducing Master RAM & RPCs by `keys.size()`x, e.g. 32x-64x!).
+    Status PutPrefixSegment(std::span<const BlockKey> keys,
+                            std::span<const BufferHandle> equal_sized_blocks,
+                            const PutOptions& opts = {});
+
+    // Fetches a contiguous prefix segment via local L1 -> 1-RPC Segment Lookup + 1-DMA RDMA Read
+    // -> fallback to tier-coalesced BatchGet.
+    std::vector<GetResult> GetPrefixSegment(std::span<const BlockKey> keys,
+                                            const RequestOptions& opts = {});
+
     // Asynchronous prefetch from Peer/L2/L3 into L1 pinned memory.
     std::future<Status> PrefetchAsync(
         std::vector<BlockKey> keys, const RequestOptions& opts = {});

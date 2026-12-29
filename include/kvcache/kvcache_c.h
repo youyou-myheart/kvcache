@@ -195,6 +195,22 @@ int kvcache_c_push_paged_tensors(
     size_t page_stride_bytes,
     size_t page_copy_bytes);
 
+// --- Contiguous Prefix Segment API (16x-128x kvcache_master metadata compression) ---
+int kvcache_c_put_prefix_segment(
+    kvcache_engine_t* engine,
+    const uint8_t* packed_keys_32,
+    size_t num_blocks,
+    const void* contiguous_payload,
+    size_t per_block_bytes);
+
+int kvcache_c_get_prefix_segment(
+    kvcache_engine_t* engine,
+    const uint8_t* packed_keys_32,
+    size_t num_blocks,
+    void* dst_contiguous_payload,
+    size_t per_block_bytes,
+    size_t* out_hit_blocks);
+
 #ifdef __cplusplus
 }
 #endif
