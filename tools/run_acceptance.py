@@ -80,6 +80,7 @@ def main() -> int:
         [sys.executable, "-B", runner, "--build-dir", str(rel_build), "--suite", "all", *common_flags],
         logs_dir,
     ))
+    rel_cases = load_json_if_exists(rel_build / "test-results" / "test_results.json") or []
 
     if not args.skip_gate and stages[-1]["passed"]:
         stages.append(run_stage(
@@ -109,7 +110,6 @@ def main() -> int:
                 logs_dir,
             ))
 
-    rel_cases = load_json_if_exists(rel_build / "test-results" / "test_results.json") or []
     gate_summary = load_json_if_exists(rel_build / "test-results" / "gate" / "summary.json")
 
     overall = all(s["passed"] for s in stages)
