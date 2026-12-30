@@ -191,6 +191,33 @@ BlockKey ComputePrefixBlockKey(const PrefixKeyParams& params) {
     return out;
 }
 
+BlockKey ComputeChunkBlockKey(const ChunkKeyParams& params) {
+    Sha256 h;
+    h.UpdateField("kvcache.chunk.v1");
+    h.UpdateField(params.namespace_id);
+    h.UpdateField(params.model_id);
+    h.UpdateField(params.kv_layout_sig);
+    h.UpdateU32(params.layer_group_id);
+    h.UpdateU32(static_cast<std::uint32_t>(params.token_ids.size()));
+    for (std::int32_t tok : params.token_ids) {
+        h.UpdateU32(static_cast<std::uint32_t>(tok));
+    }
+    BlockKey out;
+    out.bytes = h.Finalize();
+    return out;
+}
+
+BlockKey ComputeHybridStateKey(const BlockKey& prefix_tail_key,
+                               std::string_view state_tag) {
+    Sha256 h;
+    h.UpdateField("kvcache.hybrid_state.v1");
+    h.Update(prefix_tail_key.bytes.data(), prefix_tail_key.bytes.size());
+    h.UpdateField(state_tag);
+    BlockKey out;
+    out.bytes = h.Finalize();
+    return out;
+}
+
 BlockKey HashBytesToBlockKey(std::span<const std::byte> data) {
     Sha256 h;
     h.Update(data.data(), data.size());

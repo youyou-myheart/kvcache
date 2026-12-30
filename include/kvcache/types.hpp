@@ -120,6 +120,24 @@ struct PrefixKeyParams {
 // Deterministic 256-bit content-addressed key for a prefix block.
 BlockKey ComputePrefixBlockKey(const PrefixKeyParams& params);
 
+// Position-independent RAG document chunk key parameters (CacheBlend-style):
+// Hashes namespace + model + layout + layer_group + chunk tokens WITHOUT parent_key or
+// absolute prompt offset so reordered RAG chunks [Doc B, Doc A] hit anywhere in context.
+struct ChunkKeyParams {
+    std::string_view namespace_id;
+    std::string_view model_id;
+    std::string_view kv_layout_sig;
+    std::uint16_t layer_group_id = 0xFFFF;
+    std::span<const std::int32_t> token_ids;
+};
+
+BlockKey ComputeChunkBlockKey(const ChunkKeyParams& params);
+
+// Derives a recurrent/SSM/Mamba state checkpoint key cryptographically bound to an exact
+// prefix Merkle tail key and state tag (for Hybrid Mamba-Transformer / SWA checkpoints).
+BlockKey ComputeHybridStateKey(const BlockKey& prefix_tail_key,
+                               std::string_view state_tag = "mamba_ssm_v1");
+
 // Convenience: hash arbitrary string/bytes into a BlockKey (useful for tests/custom keys).
 BlockKey HashBytesToBlockKey(std::span<const std::byte> data);
 BlockKey HashStringToBlockKey(std::string_view s);
@@ -227,6 +245,9 @@ struct EngineStats {
     std::uint64_t singleflight_dedup = 0;
     std::uint64_t negative_cache_hits = 0;
     std::uint64_t compressed_bytes_saved = 0;
+    std::uint64_t async_batch_gets = 0;
+    bool l2_direct_io_active = false;
+    bool l2_io_uring_active = false;
     bool l3_circuit_open = false;
 };
 

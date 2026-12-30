@@ -8,18 +8,21 @@
 - **不可变内容寻址（Content-Addressed WORM）**：基于 `model_id + kv_layout + layer_group + parent_hash + tokens` 生成 256-bit `BlockKey`，天然无失效风暴、支持跨请求/跨节点去重与前缀链短路匹配（`MatchPrefix`）。
 - **L1 SDK 内存层（`MemoryTier` & `ShmMemoryTier`）**：4 KiB 对齐 Slab 内存池（支持 `cudaHostAlloc` 锁页 / RDMA MR / `io_uring` 预留字段）、64 分片并发索引、引用计数 Pin 保护、S3-FIFO 抗扫描淘汰；支持同机多卡/多进程 POSIX 共享内存 L1 池（`shm_name`）。
 - **L2 本地 NVMe 层（`NvmeTier`）**：
-  - `LogSegmentNvmeEngine`：多盘条带分片（`dir_paths`）+ 预分配大文件 Log-Structured Segment 轮转 + 热点块 Re-insertion 回填 + CRC32C 校验 + 崩溃安全恢复（Linux 下支持 `io_uring`）。
+  - `LogSegmentNvmeEngine`：多盘条带分片（`dir_paths`）+ 4KiB 扇区对齐 `O_DIRECT` / `F_NOCACHE` 内核页缓存旁路（`direct_io=true`）+ Linux 零外部依赖原生 `io_uring` 批量提交队列 + 热点块 Re-insertion 回填 + CRC32C 校验与坏块自动摘除回源自愈。
   - `DirFileNvmeEngine`：原子 `tmp+rename` 文件目录模式（轻量/跨平台调试）。
 - **L3 插件化远端共享后端（`IStorageBackend` SPI）**：
   - `FStoreBlobBackend`：直连 [FStore](https://github.com/youyou-myheart/FStore) `SpaceClient`（Open Chunk 聚合打包 + Freeze 只读直读 + Coalesced Read + 时间片 TTL GC）+ `meta::DistributedClient`（`allow_stale` 分片索引）。
   - `ObjectStoreBackend`：内置零依赖 HTTP/1.1 + AWS SigV4 客户端，支持 Direct Object 与 Packed Coalesced Range Read（HTTP 206），无缝对接 `fos-gateway` / AWS S3 / MinIO。
   - `CompositeBackend`：支持 L3 内多后端分级编排（如 L3a FStore Blob 热共享池 + L3b S3/fos 冷归档池 + 回源晋升）。
-- **分布式协同、压缩与推理引擎生态**：
-  - **千节点级一致性哈希多分片控制面 + 前缀段 32x~128x 元数据压缩**：
-  - 协调服务 `kvcache_master`（64 分片 `std::shared_mutex` + 紧凑 32-bit 节点槽位驻留 `CompactReplicaLoc`，零反向哈希表开销）+ `HttpClusterDirectory`（128 虚拟节点一致性哈希环，支持 `http://s0a,http://s0b|http://s1a,http://s1b|...` 多分片 × 每分片多主备 HA 拓扑）：支持单 RPC 批量块注册、Merkle 连续前缀段聚合注册（`PutPrefixSegment / GetPrefixSegment`，将 32～128 个连续块压缩为单条 64B 目录项与单次连续 DMA 拉取）、以及跨分片全局 Cache-Aware 路由。
+- **分布式协同、算法感知压缩与推理引擎生态**：
+  - **千节点级一致性哈希多分片控制面 + 主备增量反熵自同步 + 前缀段 32x~128x 元数据压缩**：
+  - 协调服务 `kvcache_master`（64 分片 `std::shared_mutex` + 紧凑 32-bit 节点槽位驻留 `CompactReplicaLoc` + `--peers` 副本间 `/v1/sync/pull` Delta Journal 增量反熵/全量快照自收敛）+ `HttpClusterDirectory`（128 虚拟节点一致性哈希环，支持 `http://s0a,http://s0b|http://s1a,http://s1b|...` 多分片 × 每分片多主备 HA 拓扑）：支持单 RPC 批量块注册、Merkle 连续前缀段聚合注册（`PutPrefixSegment / GetPrefixSegment`）及全局 Cache-Aware 路由。
   - **RDMA Verbs (`libibverbs`) & 多流 TCP 数据面**：`AlignedSlabPool` 物理页级 MR 预注册缓存（零热路径 `ibv_reg_mr` 开销），Linux 下自动动态探测 `libibverbs.so.1` 网卡并支持单边 `RDMA READ / WRITE`（无硬件 RDMA 时无缝回退至 MR 边界校验 Soft-RDMA 或 4 流并行 TCP `KVP4`）。
   - **P/D 分离（Prefill-Decode Disaggregation）直推与零分配逐层流式传输**：支持 Prefill 向 Decode 节点直接批量推送（`PushToPeer / BatchPushToPeer`），以及 Decode 预注册目标显存/内存窗口（`PrepareReceiveTarget` → `WriteToPeerTargetAsync`）实现计算与单边跨机写入重叠。
-  - **PyTorch `Tensor.data_ptr()` 原生分页零拷贝与布局转换**：`PagedTransferEngine` 直接绑定 vLLM / SGLang 非连续 PagedAttention 物理页基地址与 `block_ids` 批量 Gather/Scatter/Push（彻底消除 Python `bytes` 拷贝），配合 `KvCodec`（LZ-Fast 无损与 INT8 量化）与 `TpLayoutConverter` / `MlaLayoutConverter`。
+  - **PyTorch `Tensor.data_ptr()` 原生分页零拷贝、逐层异步预取与新一代量化/混合架构**：
+    - `PagedTransferEngine` 直接绑定 vLLM / SGLang 非连续 PagedAttention 物理页基地址，内置有界 C++ 异步拉取线程池（`BatchGetAsync` / `kvcache_async_req_t` / Python `AsyncLoadHandle`），实现第 $L$ 层 GPU 计算与第 $L+1$ 层后台 DMA 加载重叠。
+    - `KvCodec` 支持 `LZ-Fast` 无损、对称 `INT8`、**OCP `FP8 (E4M3)`** 与 **KIVI 2D `Asymmetric INT4`（Per-Channel K 离群值隔离 / Per-Token V，~6.4x 压缩率）**。
+    - 原生支持 **位置解耦 RAG Chunk 任意乱序复用 + RoPE 旋转重编码（`ComputeChunkBlockKey` + `RopePositionConverter`）**，以及 **Hybrid Mamba/Linear-Attention 循环状态 + Sliding-Window Attention (SWA) 联合原子检查点恢复（`PutHybridCheckpoint / RestoreHybridCheckpoint`）**。
 - **可观测、冷启动预热与运维工具链**：
   - 客户端内嵌 HTTP Admin/Metrics 服务（`metrics_listen=0.0.0.0:9201`，暴露 `/healthz`、`/metrics` Prometheus 抓取端点与 `/v1/resources` 实时配额 JSON）。
   - 显式 L1 内存锁死保护（`Pin / Unpin`）、在线内存弹性扩缩容（`ResizeMemory`）与离线 `.kvpack` 快照导出/冷启动预热（`ExportPack / WarmupFromPack`）。

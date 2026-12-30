@@ -9,6 +9,7 @@ extern "C" {
 
 typedef struct kvcache_engine_t kvcache_engine_t;
 typedef struct kvcache_buffer_t kvcache_buffer_t;
+typedef struct kvcache_async_req_t kvcache_async_req_t;
 
 typedef struct kvcache_c_config_t {
     size_t l1_max_bytes;
@@ -19,7 +20,7 @@ typedef struct kvcache_c_config_t {
     size_t l2_max_bytes;
     size_t l2_segment_bytes;
     int write_policy;              // 0 = async_write_behind, 1 = eviction_spill, 2 = sync
-    int compression_type;          // 0 = none, 1 = lz_fast, 2 = int8_quant
+    int compression_type;          // 0 = none, 1 = lz_fast, 2 = int8_quant, 3 = fp8_e4m3, 4 = asym_int4
     const char* l3_fstore_sim_dir; // Optional: non-empty enables FStore Blob backend
     const char* l3_s3_sim_dir;     // Optional: non-empty enables S3/fos local sim backend
     const char* l3_s3_endpoint;    // Optional: non-empty enables real HTTP/SigV4 S3/fos backend
@@ -210,6 +211,62 @@ int kvcache_c_get_prefix_segment(
     void* dst_contiguous_payload,
     size_t per_block_bytes,
     size_t* out_hit_blocks);
+
+// --- v0.6: Position-Independent RAG Chunk Keys, RoPE Re-Encoding & Non-Blocking Async Futures ---
+void kvcache_c_compute_chunk_key(
+    const char* namespace_id,
+    const char* model_id,
+    const char* kv_layout_sig,
+    uint16_t layer_group_id,
+    const int32_t* token_ids,
+    size_t num_tokens,
+    uint8_t out_key_32[32]);
+
+int kvcache_c_rope_shift_f32(
+    float* key_tensor,
+    uint32_t num_tokens,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    int64_t cached_start_pos,
+    int64_t target_start_pos,
+    float rope_theta,
+    int neox_half_split_style);
+
+int kvcache_c_batch_get_buffers_async(
+    kvcache_engine_t* engine,
+    const uint8_t* packed_keys_32,
+    size_t num_blocks,
+    kvcache_async_req_t** out_req);
+
+int kvcache_c_load_paged_tensors_async(
+    kvcache_engine_t* engine,
+    const uint8_t* packed_keys_32,
+    size_t num_blocks,
+    void* k_base_ptr,
+    void* v_base_ptr,
+    const int32_t* block_ids,
+    size_t page_stride_bytes,
+    size_t page_copy_bytes,
+    kvcache_async_req_t** out_req);
+
+// Returns 1 if completed, 0 if still running in background.
+int kvcache_c_async_is_ready(kvcache_async_req_t* req);
+
+// Waits up to `timeout_ms` (0 = infinite) for completion and populates `*out_hit_blocks`
+// (longest contiguous prefix hit count for layer loads, or total hits).
+int kvcache_c_async_wait(
+    kvcache_async_req_t* req,
+    uint32_t timeout_ms,
+    size_t* out_hit_blocks);
+
+// Transfers ownership of pinned ZeroCopyBuffer at `index` after `kvcache_c_async_wait`.
+int kvcache_c_async_take_buffer(
+    kvcache_async_req_t* req,
+    size_t index,
+    kvcache_buffer_t** out_buf,
+    int* out_tier);
+
+void kvcache_c_async_destroy(kvcache_async_req_t* req);
 
 #ifdef __cplusplus
 }

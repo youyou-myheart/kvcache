@@ -111,6 +111,69 @@ class ZeroCopyBuffer:
         self.release()
 
 
+class AsyncLoadHandle:
+    """Non-blocking C++ background load future for layer-pipelined KV prefetch & paged scatter."""
+
+    def __init__(
+        self,
+        lib: ctypes.CDLL,
+        req_handle: ctypes.c_void_p,
+        num_blocks: int,
+        keepalive: Any = None,
+    ):
+        self._lib = lib
+        self._req = req_handle
+        self._num_blocks = num_blocks
+        self._keepalive = keepalive
+
+    def is_ready(self) -> bool:
+        if not getattr(self, "_req", None):
+            return True
+        return bool(self._lib.kvcache_c_async_is_ready(self._req))
+
+    def wait(self, timeout_ms: int = 0) -> int:
+        if not getattr(self, "_req", None):
+            return 0
+        hits = ctypes.c_size_t(0)
+        rc = self._lib.kvcache_c_async_wait(self._req, ctypes.c_uint32(timeout_ms), ctypes.byref(hits))
+        if rc == 7:
+            raise TimeoutError(f"kvcache_c_async_wait timed out after {timeout_ms} ms")
+        if rc != 0:
+            raise RuntimeError(f"kvcache_c_async_wait failed with code {rc}")
+        return int(hits.value)
+
+    def take_buffers(self, timeout_ms: int = 0) -> List[ZeroCopyBuffer]:
+        hits = self.wait(timeout_ms=timeout_ms)
+        out: List[ZeroCopyBuffer] = []
+        if not getattr(self, "_req", None):
+            return out
+        for i in range(hits):
+            buf_h = ctypes.c_void_p()
+            tier = ctypes.c_int(0)
+            rc = self._lib.kvcache_c_async_take_buffer(
+                self._req, ctypes.c_size_t(i), ctypes.byref(buf_h), ctypes.byref(tier)
+            )
+            if rc != 0 or not buf_h.value:
+                break
+            out.append(ZeroCopyBuffer(self._lib, buf_h))
+        return out
+
+    def release(self) -> None:
+        if getattr(self, "_req", None):
+            self._lib.kvcache_c_async_destroy(self._req)
+            self._req = None
+            self._keepalive = None
+
+    def __enter__(self) -> "AsyncLoadHandle":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.release()
+
+    def __del__(self) -> None:
+        self.release()
+
+
 class KVCacheClient:
     def __init__(
         self,
@@ -209,6 +272,34 @@ class KVCacheClient:
             ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
             ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)
         ]
+        self._lib.kvcache_c_compute_chunk_key.argtypes = [
+            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+            ctypes.c_uint16, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint8)
+        ]
+        self._lib.kvcache_c_rope_shift_f32.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_float, ctypes.c_int
+        ]
+        self._lib.kvcache_c_batch_get_buffers_async.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_void_p)
+        ]
+        self._lib.kvcache_c_load_paged_tensors_async.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p)
+        ]
+        self._lib.kvcache_c_async_is_ready.argtypes = [ctypes.c_void_p]
+        self._lib.kvcache_c_async_is_ready.restype = ctypes.c_int
+        self._lib.kvcache_c_async_wait.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_size_t)
+        ]
+        self._lib.kvcache_c_async_take_buffer.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_int)
+        ]
+        self._lib.kvcache_c_async_destroy.argtypes = [ctypes.c_void_p]
 
         self._handle = ctypes.c_void_p()
         if dsl is not None or use_env:
@@ -580,6 +671,99 @@ class KVCacheClient:
             raise RuntimeError(f"kvcache_c_get_prefix_segment failed with code {rc}")
         raw = out_buf.raw
         return [raw[i * per_block_bytes : (i + 1) * per_block_bytes] for i in range(hits.value)]
+
+    def compute_chunk_key(
+        self,
+        namespace_id: str,
+        model_id: str,
+        kv_layout_sig: str,
+        tokens: List[int],
+        layer_group_id: int = 0xFFFF,
+    ) -> bytes:
+        arr = (ctypes.c_int32 * len(tokens))(*tokens)
+        out = (ctypes.c_uint8 * 32)()
+        self._lib.kvcache_c_compute_chunk_key(
+            namespace_id.encode(),
+            model_id.encode(),
+            kv_layout_sig.encode(),
+            ctypes.c_uint16(layer_group_id),
+            arr,
+            len(tokens),
+            out,
+        )
+        return bytes(out)
+
+    def rope_shift_f32(
+        self,
+        key_tensor_or_ptr: Any,
+        num_tokens: int,
+        num_kv_heads: int,
+        head_dim: int,
+        cached_start_pos: int,
+        target_start_pos: int,
+        rope_theta: float = 10000.0,
+        neox_half_split_style: bool = True,
+    ) -> None:
+        ptr, keep = resolve_raw_data_ptr(key_tensor_or_ptr)
+        _ = keep
+        rc = self._lib.kvcache_c_rope_shift_f32(
+            ctypes.c_void_p(ptr),
+            ctypes.c_uint32(num_tokens),
+            ctypes.c_uint32(num_kv_heads),
+            ctypes.c_uint32(head_dim),
+            ctypes.c_int64(cached_start_pos),
+            ctypes.c_int64(target_start_pos),
+            ctypes.c_float(rope_theta),
+            1 if neox_half_split_style else 0,
+        )
+        if rc != 0:
+            raise RuntimeError(f"kvcache_c_rope_shift_f32 failed with code {rc}")
+
+    def batch_get_buffers_async(self, keys: List[bytes]) -> AsyncLoadHandle:
+        packed = b"".join(keys)
+        k_arr = (ctypes.c_uint8 * len(packed)).from_buffer_copy(packed) if keys else None
+        req_h = ctypes.c_void_p()
+        rc = self._lib.kvcache_c_batch_get_buffers_async(
+            self._handle, k_arr, len(keys), ctypes.byref(req_h)
+        )
+        if rc != 0:
+            raise RuntimeError(f"kvcache_c_batch_get_buffers_async failed with code {rc}")
+        return AsyncLoadHandle(self._lib, req_h, len(keys), keepalive=(self, k_arr))
+
+    def load_paged_tensors_async(
+        self,
+        keys: List[bytes],
+        k_tensor_or_ptr: Any,
+        block_ids: List[int],
+        page_stride_bytes: int,
+        page_copy_bytes: int = 0,
+        v_tensor_or_ptr: Any = None,
+    ) -> AsyncLoadHandle:
+        if len(keys) != len(block_ids):
+            raise ValueError("keys and block_ids must have identical length")
+        copy_bytes = page_copy_bytes if page_copy_bytes > 0 else page_stride_bytes
+        packed = b"".join(keys)
+        k_arr = (ctypes.c_uint8 * len(packed)).from_buffer_copy(packed) if keys else None
+        b_arr = (ctypes.c_int32 * len(block_ids))(*block_ids) if block_ids else None
+        k_ptr, k_keep = resolve_raw_data_ptr(k_tensor_or_ptr) if keys else (0, None)
+        v_ptr, v_keep = resolve_raw_data_ptr(v_tensor_or_ptr) if (keys and v_tensor_or_ptr is not None) else (0, None)
+        req_h = ctypes.c_void_p()
+        rc = self._lib.kvcache_c_load_paged_tensors_async(
+            self._handle,
+            k_arr,
+            len(keys),
+            ctypes.c_void_p(k_ptr) if k_ptr else None,
+            ctypes.c_void_p(v_ptr) if v_ptr else None,
+            b_arr,
+            page_stride_bytes,
+            copy_bytes,
+            ctypes.byref(req_h),
+        )
+        if rc != 0:
+            raise RuntimeError(f"kvcache_c_load_paged_tensors_async failed with code {rc}")
+        return AsyncLoadHandle(
+            self._lib, req_h, len(keys), keepalive=(self, k_arr, b_arr, k_keep, v_keep)
+        )
 
 
 def open_client(dsl: Optional[str] = None, lib_path: Optional[Path] = None) -> KVCacheClient:

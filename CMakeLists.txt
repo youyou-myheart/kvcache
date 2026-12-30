@@ -134,6 +134,10 @@ if(KVCACHE_BUILD_TESTS)
     add_executable(kvcache_prod_scenarios_test tests/kvcache_production_scenarios_test.cpp)
     target_link_libraries(kvcache_prod_scenarios_test PRIVATE kvcache kvcache_c)
     add_test(NAME kvcache_production_scenarios_test COMMAND kvcache_prod_scenarios_test)
+
+    add_executable(kvcache_v6_test tests/kvcache_v6_mainstream_gaps_test.cpp)
+    target_link_libraries(kvcache_v6_test PRIVATE kvcache kvcache_c)
+    add_test(NAME kvcache_v6_mainstream_gaps_test COMMAND kvcache_v6_test)
 endif()
 
 if(KVCACHE_BUILD_BENCHMARKS)

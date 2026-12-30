@@ -77,6 +77,8 @@ struct BenchMetrics {
 
     double codec_int8_mib_s = 0.0;
     double codec_int8_ratio = 0.0;
+    double codec_fp8_mib_s = 0.0;
+    double codec_int4_ratio = 0.0;
 };
 
 int RunBenchmarkProfile(std::size_t num_blocks, std::size_t block_kib, BenchMetrics* out) {
@@ -345,6 +347,17 @@ int RunBenchmarkProfile(std::size_t num_blocks, std::size_t block_kib, BenchMetr
     const double codec_sec = std::chrono::duration<double>(tc1 - tc0).count();
     const double codec_mib = static_cast<double>(fspan.size()) / (1024.0 * 1024.0);
 
+    auto tfp0 = std::chrono::steady_clock::now();
+    auto enc_fp8 = KvCodec::Compress(fspan, CompressionType::kFp8E4M3, 64).value();
+    auto dec_fp8 = KvCodec::Decompress(enc_fp8).value();
+    auto tfp1 = std::chrono::steady_clock::now();
+    if (dec_fp8.size() != fspan.size()) return 1;
+    const double codec_fp8_sec = std::chrono::duration<double>(tfp1 - tfp0).count();
+
+    auto enc_int4 = KvCodec::Compress(fspan, CompressionType::kAsymInt4, 64).value();
+    auto dec_int4 = KvCodec::Decompress(enc_int4).value();
+    if (dec_int4.size() != fspan.size()) return 1;
+
     // 9. RDMA Transport P/D Direct BatchPushToPeer & Contiguous PrefixSegment Fetch
     auto rdma_dir = CreateInMemoryClusterDirectory();
     auto rdma_a = CreateRdmaP2PTransport({}).value();
@@ -502,6 +515,8 @@ int RunBenchmarkProfile(std::size_t num_blocks, std::size_t block_kib, BenchMetr
     out->dir_sharded_lookup_klocs_s = dir_sharded_lookup_klocs_s;
     out->codec_int8_mib_s = codec_mib / codec_sec;
     out->codec_int8_ratio = static_cast<double>(fspan.size()) / static_cast<double>(enc.size());
+    out->codec_fp8_mib_s = codec_mib / codec_fp8_sec;
+    out->codec_int4_ratio = static_cast<double>(fspan.size()) / static_cast<double>(enc_int4.size());
     return 0;
 }
 
@@ -606,7 +621,9 @@ int main(int argc, char** argv) {
                   << "\"dir_batch_reg_klocs_s\":" << m.dir_batch_reg_klocs_s << ","
                   << "\"dir_sharded_lookup_klocs_s\":" << m.dir_sharded_lookup_klocs_s << ","
                   << "\"codec_int8_mib_s\":" << m.codec_int8_mib_s << ","
-                  << "\"codec_int8_ratio\":" << m.codec_int8_ratio
+                  << "\"codec_int8_ratio\":" << m.codec_int8_ratio << ","
+                  << "\"codec_fp8_mib_s\":" << m.codec_fp8_mib_s << ","
+                  << "\"codec_int4_ratio\":" << m.codec_int4_ratio
                   << "}\n";
     } else {
         std::cout << "=== kvcache Production LLM Benchmark (" << m.blocks << " x " << m.block_kib
@@ -630,8 +647,9 @@ int main(int argc, char** argv) {
         std::cout << "  PagedTensor Gather+Scat : " << m.paged_tensor_mib_s << " MiB/s\n";
         std::cout << "  2-Shard Dir Reg / Lookup: " << m.dir_batch_reg_klocs_s << " Kblocks/s reg, "
                   << m.dir_sharded_lookup_klocs_s << " Kblocks/s lookup\n";
-        std::cout << "  INT8 Quant Codec        : " << m.codec_int8_mib_s << " MiB/s (ratio="
-                  << m.codec_int8_ratio << "x)\n";
+        std::cout << "  INT8 / FP8 / INT4 Codec : INT8=" << m.codec_int8_mib_s << " MiB/s ("
+                  << m.codec_int8_ratio << "x), FP8=" << m.codec_fp8_mib_s << " MiB/s, AsymINT4="
+                  << m.codec_int4_ratio << "x\n";
     }
     return 0;
 }

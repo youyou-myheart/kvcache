@@ -40,6 +40,14 @@ struct PutItem {
     PutOptions opts;
 };
 
+// Restored Hybrid Attention (Mamba / Linear-Attention recurrent state + SWA/Full KV window).
+struct HybridMatchResult {
+    std::size_t matched_prefix_blocks = 0;   // 0 = no valid (state + KV window) checkpoint found
+    std::size_t window_start_block = 0;      // First KV block index loaded (>= 0 when SWA enabled)
+    GetResult recurrent_state;               // Recurrent Mamba/SSM state at `matched_prefix_blocks`
+    std::vector<GetResult> window_kv_blocks; // Loaded KV blocks for `[window_start_block .. matched_prefix_blocks)`
+};
+
 class KVCacheEngine {
 public:
     static StatusOr<std::unique_ptr<KVCacheEngine>> Create(
@@ -65,9 +73,31 @@ public:
     std::vector<GetResult> BatchGet(
         std::span<const BlockKey> keys, const RequestOptions& opts = {});
 
+    // Non-blocking asynchronous BatchGet executed on the engine's bounded async fetch pool
+    // (enables true layer-by-layer compute/DMA pipelining in vLLM V1 / SGLang connectors).
+    std::future<std::vector<GetResult>> BatchGetAsync(
+        std::vector<BlockKey> keys, const RequestOptions& opts = {});
+
     // Non-blocking (under AsyncWriteBehind) insertion into L1 + SHM/P2P register + background L2/L3 spill.
     Status Put(const BlockKey& key, BufferHandle buffer, const PutOptions& opts = {});
     Status BatchPut(std::span<const PutItem> items);
+
+    // Hybrid Mamba/Linear-Attention + Sliding-Window Attention (SWA) Atomic State Checkpoints:
+    // Commits trailing/full KV blocks alongside the fixed-size recurrent state bound to `prefix_tail_key`.
+    Status PutHybridCheckpoint(const BlockKey& prefix_tail_key,
+                               BufferHandle recurrent_state,
+                               std::span<const PutItem> window_kv_items,
+                               std::string_view state_tag = "mamba_ssm_v1",
+                               const PutOptions& state_opts = {});
+
+    // Restores the longest prefix boundary `t` where BOTH the recurrent state at `prefix_keys[t-1]`
+    // AND all required KV blocks in `[max(0, t - swa_window_blocks) .. t)` (or `[0 .. t)` when
+    // `swa_window_blocks == 0`) are available across L1/SHM/Peer/L2/L3.
+    StatusOr<HybridMatchResult> RestoreHybridCheckpoint(
+        std::span<const BlockKey> prefix_keys,
+        std::size_t swa_window_blocks = 0,
+        std::string_view state_tag = "mamba_ssm_v1",
+        const RequestOptions& opts = {});
 
     // Contiguous Prefix Segment API (1000+-node metadata compression):
     // Packs `keys.size()` equal-sized blocks into ONE contiguous RDMA-registered slab and

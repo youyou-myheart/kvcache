@@ -5,7 +5,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -151,7 +153,35 @@ struct ClusterDirectoryServer::Impl {
     std::atomic<std::uint64_t> lookups_total{0};
     std::atomic<std::uint64_t> routes_total{0};
     std::atomic<std::uint64_t> reaped_nodes_total{0};
+    std::atomic<std::uint64_t> peer_syncs_total{0};
     std::atomic<std::uint64_t> rr_counter{0};
+
+    // Master-to-Master Anti-Entropy Delta Journal & Peer Sync State:
+    static constexpr std::size_t kMaxJournalEntries = 32768;
+    struct JournalEntry {
+        std::uint64_t seq = 0;
+        std::uint64_t created_ms = 0;
+        std::uint64_t ttl_ms = 0;
+        std::string record_line;  // TSV prefix without trailing ttl column when dynamic ttl needed
+    };
+    mutable std::mutex journal_mu;
+    std::atomic<std::uint64_t> mutation_seq{0};
+    std::deque<JournalEntry> journal;
+
+    std::mutex peer_sync_mu;
+    std::condition_variable peer_sync_cv;
+    bool peer_sync_stop = false;
+    std::thread peer_sync_thread;
+    std::unordered_map<std::string, std::uint64_t> peer_cursors;
+
+    void RecordMutation(std::string line, std::uint64_t created_ms, std::uint64_t ttl_ms = 0) {
+        std::lock_guard<std::mutex> lk(journal_mu);
+        const std::uint64_t seq = mutation_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (journal.size() >= kMaxJournalEntries) {
+            journal.pop_front();
+        }
+        journal.push_back(JournalEntry{seq, created_ms, ttl_ms, std::move(line)});
+    }
 
     static std::size_t ShardFor(const BlockKey& k) noexcept {
         return static_cast<std::size_t>(k.FastHash64()) % kNumShards;
@@ -433,6 +463,281 @@ struct ClusterDirectoryServer::Impl {
         }
     }
 
+    std::string ExportSyncPayload(std::uint64_t since_seq) {
+        const std::uint64_t now = NowMs();
+        {
+            std::lock_guard<std::mutex> lk(journal_mu);
+            const std::uint64_t cur_seq = mutation_seq.load(std::memory_order_acquire);
+            if (since_seq == cur_seq && since_seq > 0) {
+                return "MODE\tNOOP\t" + std::to_string(cur_seq) + "\n";
+            }
+            if (since_seq > 0 && !journal.empty() &&
+                since_seq >= (journal.front().seq - 1) && since_seq < cur_seq) {
+                std::ostringstream delta;
+                delta << "MODE\tDELTA\t" << cur_seq << "\n";
+                for (const auto& e : journal) {
+                    if (e.seq <= since_seq) continue;
+                    if (e.ttl_ms > 0) {
+                        const std::uint64_t elapsed = (now > e.created_ms) ? (now - e.created_ms) : 0;
+                        if (elapsed >= e.ttl_ms) continue;  // Already expired before sync!
+                        delta << e.record_line << "\t" << (e.ttl_ms - elapsed) << "\n";
+                    } else {
+                        delta << e.record_line << "\n";
+                    }
+                }
+                return delta.str();
+            }
+        }
+
+        // Full live anti-entropy snapshot fallback (for newly booted / lagging peer replicas).
+        const std::uint64_t cur_seq = mutation_seq.load(std::memory_order_acquire);
+        const auto live_slots = SnapshotLiveNodesBySlot(now);
+        std::ostringstream full;
+        full << "MODE\tFULL\t" << cur_seq << "\n";
+        for (const auto& [slot, snap] : live_slots) {
+            std::uint64_t rem = cfg.default_lease_ttl_ms;
+            {
+                std::shared_lock<std::shared_mutex> nlk(nodes_mu);
+                if (slot < slots_table.size() && slots_table[slot]) {
+                    const std::uint64_t exp = slots_table[slot]->expire_ms.load(std::memory_order_relaxed);
+                    rem = (exp > now) ? (exp - now) : 1;
+                }
+            }
+            full << "N\t" << snap.node_id << "\t" << snap.endpoint << "\t"
+                 << snap.load_factor << "\t" << rem << "\n";
+        }
+        for (std::size_t s = 0; s < kNumShards; ++s) {
+            std::shared_lock<std::shared_mutex> slk(shards[s].mu);
+            for (const auto& [key, vec] : shards[s].index) {
+                const std::string hex = key.ToHex();
+                for (const auto& loc : vec) {
+                    if (loc.expire_ms <= now) continue;
+                    auto nit = live_slots.find(loc.node_slot);
+                    if (nit == live_slots.end()) continue;
+                    full << "B\t" << hex << "\t" << nit->second.node_id << "\t"
+                         << nit->second.endpoint << "\t" << static_cast<int>(loc.tier) << "\t"
+                         << loc.remote_addr << "\t" << loc.rkey << "\t"
+                         << loc.byte_length << "\t" << (loc.expire_ms - now) << "\n";
+                }
+            }
+            for (const auto& [head_k, vec] : shards[s].segments) {
+                const std::string head_hex = head_k.ToHex();
+                for (const auto& seg : vec) {
+                    if (seg.expire_ms <= now) continue;
+                    auto nit = live_slots.find(seg.node_slot);
+                    if (nit == live_slots.end()) continue;
+                    full << "S\t" << head_hex << "\t" << seg.tail_key.ToHex() << "\t"
+                         << seg.block_count << "\t" << seg.stride_bytes << "\t"
+                         << nit->second.node_id << "\t" << nit->second.endpoint << "\t"
+                         << static_cast<int>(seg.tier) << "\t" << seg.base_remote_addr << "\t"
+                         << seg.rkey << "\t" << seg.per_block_bytes << "\t"
+                         << (seg.expire_ms - now) << "\n";
+                }
+            }
+        }
+        return full.str();
+    }
+
+    bool ApplySyncPayload(const std::string& body, std::uint64_t* out_remote_seq) {
+        const auto lines = ParseLines(body);
+        if (lines.empty()) return false;
+        const auto hdr = SplitTabs(lines[0]);
+        if (hdr.size() < 3 || hdr[0] != "MODE") return false;
+        const std::string& mode = hdr[1];
+        const std::uint64_t remote_seq = std::stoull(hdr[2]);
+        if (out_remote_seq) *out_remote_seq = remote_seq;
+        if (mode == "NOOP") return true;
+
+        const std::uint64_t now = NowMs();
+        std::vector<BlockRegistration> batch_regs;
+        for (std::size_t i = 1; i < lines.size(); ++i) {
+            const auto cols = SplitTabs(lines[i]);
+            if (cols.empty()) continue;
+            if (cols[0] == "N" && cols.size() >= 5) {
+                const std::uint64_t rem = std::max<std::uint64_t>(1, std::stoull(cols[4]));
+                auto ne = GetOrCreateNode(cols[1], cols[2], now + rem);
+                ne->load_factor.store(std::stod(cols[3]), std::memory_order_relaxed);
+            } else if (cols[0] == "L" && cols.size() >= 2) {
+                RemoveNodeById(cols[1]);
+            } else if (cols[0] == "B" && cols.size() >= 9) {
+                auto k = BlockKey::FromHex(cols[1]);
+                if (!k.has_value()) continue;
+                const std::uint64_t rem = std::max<std::uint64_t>(1, std::stoull(cols[8]));
+                BlockRegistration reg;
+                reg.key = *k;
+                reg.loc.node_id = cols[2];
+                reg.loc.endpoint = cols[3];
+                reg.loc.tier = static_cast<Tier>(std::stoi(cols[4]));
+                reg.loc.remote_addr = std::stoull(cols[5]);
+                reg.loc.rkey = static_cast<std::uint32_t>(std::stoul(cols[6]));
+                reg.loc.byte_length = std::stoull(cols[7]);
+                reg.loc.expire_ms = now + rem;
+                batch_regs.push_back(std::move(reg));
+            } else if (cols[0] == "U" && cols.size() >= 3) {
+                if (!batch_regs.empty()) {
+                    ApplyBatchRegistrations(batch_regs, now);
+                    batch_regs.clear();
+                }
+                if (auto k = BlockKey::FromHex(cols[2]); k.has_value()) {
+                    RemoveNodeBlocksFromShards(FindNodeSlot(cols[1]), {*k});
+                }
+            } else if (cols[0] == "S" && cols.size() >= 12) {
+                auto hk = BlockKey::FromHex(cols[1]);
+                auto tk = BlockKey::FromHex(cols[2]);
+                if (!hk.has_value() || !tk.has_value()) continue;
+                const std::uint64_t rem = std::max<std::uint64_t>(1, std::stoull(cols[11]));
+                const std::uint64_t exp = now + rem;
+                auto ne = GetOrCreateNode(cols[5], cols[6], exp);
+                CompactSegmentLoc cseg;
+                cseg.tail_key = *tk;
+                cseg.block_count = static_cast<std::uint32_t>(std::stoul(cols[3]));
+                cseg.stride_bytes = static_cast<std::uint32_t>(std::stoul(cols[4]));
+                cseg.node_slot = ne->slot_id;
+                cseg.tier = static_cast<Tier>(std::stoi(cols[7]));
+                cseg.base_remote_addr = std::stoull(cols[8]);
+                cseg.rkey = static_cast<std::uint32_t>(std::stoul(cols[9]));
+                cseg.per_block_bytes = static_cast<std::uint32_t>(std::stoul(cols[10]));
+                cseg.expire_ms = exp;
+
+                auto& shard = shards[ShardFor(*hk)];
+                std::unique_lock<std::shared_mutex> slk(shard.mu);
+                auto& vec = shard.segments[*hk];
+                vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                         [&](const CompactSegmentLoc& e) {
+                                             return e.expire_ms <= now ||
+                                                    (e.node_slot == cseg.node_slot &&
+                                                     e.tail_key == cseg.tail_key &&
+                                                     e.block_count == cseg.block_count);
+                                         }),
+                          vec.end());
+                vec.push_back(cseg);
+            } else if (cols[0] == "X" && cols.size() >= 4) {
+                auto hk = BlockKey::FromHex(cols[2]);
+                auto tk = BlockKey::FromHex(cols[3]);
+                const std::uint32_t slot = FindNodeSlot(cols[1]);
+                if (hk.has_value() && tk.has_value() && slot != 0) {
+                    auto& shard = shards[ShardFor(*hk)];
+                    std::unique_lock<std::shared_mutex> slk(shard.mu);
+                    auto it = shard.segments.find(*hk);
+                    if (it != shard.segments.end()) {
+                        auto& vec = it->second;
+                        vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                                 [&](const CompactSegmentLoc& e) {
+                                                     return e.node_slot == slot && e.tail_key == *tk;
+                                                 }),
+                                  vec.end());
+                        if (vec.empty()) shard.segments.erase(it);
+                    }
+                }
+            }
+        }
+        if (!batch_regs.empty()) {
+            ApplyBatchRegistrations(batch_regs, now);
+        }
+        SaveStateSnapshot();
+        return true;
+    }
+
+    static StatusOr<std::string> HttpGetSimple(const std::string& base_url,
+                                               const std::string& path_query,
+                                               int timeout_ms = 1500) {
+        std::string rest = base_url;
+        if (rest.rfind("http://", 0) == 0) rest = rest.substr(7);
+        while (!rest.empty() && rest.back() == '/') rest.pop_back();
+        auto colon = rest.rfind(':');
+        if (colon == std::string::npos) {
+            return Status::InvalidArgument("peer URL missing host:port: " + base_url);
+        }
+        const std::string host = rest.substr(0, colon);
+        const auto port = static_cast<std::uint16_t>(std::stoi(rest.substr(colon + 1)));
+
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return Status::IoError("peer sync socket failed");
+
+        struct sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+            ::close(fd);
+            return Status::InvalidArgument("invalid peer IPv4 host: " + host);
+        }
+        if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            return Status::Unavailable("peer master unreachable: " + base_url);
+        }
+
+        std::ostringstream req;
+        req << "GET " << path_query << " HTTP/1.1\r\n"
+            << "Host: " << host << ":" << port << "\r\n"
+            << "Connection: close\r\n\r\n";
+        const std::string wire = req.str();
+        if (!SendAll(fd, wire.data(), wire.size())) {
+            ::close(fd);
+            return Status::IoError("failed sending peer sync GET");
+        }
+
+        std::string raw;
+        char buf[8192];
+        while (true) {
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            const int pr = ::poll(&pfd, 1, timeout_ms);
+            if (pr <= 0) break;
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            raw.append(buf, static_cast<std::size_t>(n));
+        }
+        ::close(fd);
+
+        const auto hdr_end = raw.find("\r\n\r\n");
+        if (hdr_end == std::string::npos || raw.rfind("HTTP/1.1 200", 0) != 0) {
+            return Status::IoError("invalid peer sync HTTP response");
+        }
+        return raw.substr(hdr_end + 4);
+    }
+
+    Status SyncFromPeersOnce(const std::string& self_ep) {
+        if (cfg.peer_endpoints.empty()) return Status::Ok();
+        Status last_err = Status::Ok();
+        bool any_ok = false;
+
+        for (const auto& peer : cfg.peer_endpoints) {
+            if (peer.empty() || peer == self_ep) continue;
+            std::uint64_t since = 0;
+            {
+                std::lock_guard<std::mutex> lk(peer_sync_mu);
+                auto it = peer_cursors.find(peer);
+                if (it != peer_cursors.end()) since = it->second;
+            }
+
+            auto body_or = HttpGetSimple(peer, "/v1/sync/pull?since=" + std::to_string(since));
+            if (!body_or.ok()) {
+                last_err = body_or.status();
+                continue;
+            }
+            std::uint64_t remote_seq = 0;
+            if (!ApplySyncPayload(body_or.value(), &remote_seq)) {
+                last_err = Status::Corrupted("malformed sync payload from " + peer);
+                continue;
+            }
+            // If peer restarted with lower seq than our cursor, pull full snapshot immediately!
+            if (since > 0 && remote_seq < since) {
+                auto full_or = HttpGetSimple(peer, "/v1/sync/pull?since=0");
+                if (full_or.ok()) {
+                    (void)ApplySyncPayload(full_or.value(), &remote_seq);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(peer_sync_mu);
+                peer_cursors[peer] = remote_seq;
+            }
+            peer_syncs_total.fetch_add(1, std::memory_order_relaxed);
+            any_ok = true;
+        }
+        return (any_ok || last_err.ok()) ? Status::Ok() : last_err;
+    }
+
     struct ResolvedCompactItem {
         BlockKey key;
         CompactReplicaLoc loc;
@@ -571,8 +876,23 @@ struct ClusterDirectoryServer::Impl {
               << "kvcache_master_routes_total " << routes_total.load() << "\n"
               << "# HELP kvcache_master_reaped_nodes_total Expired/dead nodes reaped.\n"
               << "# TYPE kvcache_master_reaped_nodes_total counter\n"
-              << "kvcache_master_reaped_nodes_total " << reaped_nodes_total.load() << "\n";
+              << "kvcache_master_reaped_nodes_total " << reaped_nodes_total.load() << "\n"
+              << "# HELP kvcache_master_mutation_seq Monotonic anti-entropy journal sequence number.\n"
+              << "# TYPE kvcache_master_mutation_seq counter\n"
+              << "kvcache_master_mutation_seq " << mutation_seq.load(std::memory_order_relaxed) << "\n"
+              << "# HELP kvcache_master_peer_syncs_total Successful anti-entropy pulls from peer masters.\n"
+              << "# TYPE kvcache_master_peer_syncs_total counter\n"
+              << "kvcache_master_peer_syncs_total " << peer_syncs_total.load(std::memory_order_relaxed) << "\n";
             return BuildHttpResponse(200, "OK", m.str(), keep_alive);
+        }
+
+        if (method == "GET" && uri.rfind("/v1/sync/pull", 0) == 0) {
+            std::uint64_t since = 0;
+            const auto qpos = uri.find("since=");
+            if (qpos != std::string::npos) {
+                since = std::stoull(uri.substr(qpos + 6));
+            }
+            return BuildHttpResponse(200, "OK", ExportSyncPayload(since), keep_alive);
         }
 
         if (method == "GET" && uri == "/v1/nodes") {
@@ -610,12 +930,15 @@ struct ClusterDirectoryServer::Impl {
                                    : cfg.default_lease_ttl_ms;
             const double load = kv.count("load") ? std::stod(kv["load"]) : 0.0;
             const std::uint64_t now = NowMs();
-            const std::uint64_t exp = now + (ttl > 0 ? ttl : cfg.default_lease_ttl_ms);
+            const std::uint32_t eff_ttl = ttl > 0 ? ttl : cfg.default_lease_ttl_ms;
+            const std::uint64_t exp = now + eff_ttl;
 
             MaybePruneExpired(now);
             auto entry = GetOrCreateNode(node_id, kv["endpoint"], exp);
             entry->expire_ms.store(exp, std::memory_order_relaxed);
             entry->load_factor.store(load, std::memory_order_relaxed);
+            RecordMutation("N\t" + node_id + "\t" + kv["endpoint"] + "\t" + std::to_string(load),
+                           now, eff_ttl);
             SaveStateSnapshot();
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
@@ -627,6 +950,7 @@ struct ClusterDirectoryServer::Impl {
                 return BuildHttpResponse(400, "Bad Request", "missing node_id\n", keep_alive);
             }
             RemoveNodeById(node_id);
+            RecordMutation("L\t" + node_id, NowMs(), 0);
             SaveStateSnapshot();
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
@@ -641,8 +965,9 @@ struct ClusterDirectoryServer::Impl {
             const std::uint32_t ttl =
                 kv.count("ttl_ms") ? static_cast<std::uint32_t>(std::stoul(kv["ttl_ms"]))
                                    : cfg.default_lease_ttl_ms;
+            const std::uint32_t eff_ttl = ttl > 0 ? ttl : cfg.default_lease_ttl_ms;
             const std::uint64_t now = NowMs();
-            const std::uint64_t exp = now + (ttl > 0 ? ttl : cfg.default_lease_ttl_ms);
+            const std::uint64_t exp = now + eff_ttl;
 
             BlockRegistration reg;
             reg.key = *key_opt;
@@ -656,6 +981,13 @@ struct ClusterDirectoryServer::Impl {
 
             MaybePruneExpired(now);
             ApplyBatchRegistrations({reg}, now);
+            {
+                std::ostringstream jl;
+                jl << "B\t" << reg.key.ToHex() << "\t" << reg.loc.node_id << "\t"
+                   << reg.loc.endpoint << "\t" << static_cast<int>(reg.loc.tier) << "\t"
+                   << reg.loc.remote_addr << "\t" << reg.loc.rkey << "\t" << reg.loc.byte_length;
+                RecordMutation(jl.str(), now, eff_ttl);
+            }
             SaveStateSnapshot();
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
@@ -717,6 +1049,14 @@ struct ClusterDirectoryServer::Impl {
             }
             MaybePruneExpired(now);
             ApplyBatchRegistrations(regs, now);
+            for (const auto& r : regs) {
+                const std::uint64_t rem = (r.loc.expire_ms > now) ? (r.loc.expire_ms - now) : 1;
+                std::ostringstream jl;
+                jl << "B\t" << r.key.ToHex() << "\t" << r.loc.node_id << "\t"
+                   << r.loc.endpoint << "\t" << static_cast<int>(r.loc.tier) << "\t"
+                   << r.loc.remote_addr << "\t" << r.loc.rkey << "\t" << r.loc.byte_length;
+                RecordMutation(jl.str(), now, rem);
+            }
             batch_registrations_total.fetch_add(1, std::memory_order_relaxed);
             SaveStateSnapshot();
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
@@ -772,6 +1112,15 @@ struct ClusterDirectoryServer::Impl {
                 vec.push_back(cseg);
             }
             segment_registrations_total.fetch_add(1, std::memory_order_relaxed);
+            {
+                const std::uint64_t rem = (exp > now) ? (exp - now) : 1;
+                std::ostringstream jl;
+                jl << "S\t" << head_opt->ToHex() << "\t" << tail_opt->ToHex() << "\t"
+                   << count << "\t" << stride << "\t" << node_id << "\t" << kv["endpoint"] << "\t"
+                   << static_cast<int>(cseg.tier) << "\t" << cseg.base_remote_addr << "\t"
+                   << cseg.rkey << "\t" << cseg.per_block_bytes;
+                RecordMutation(jl.str(), now, rem);
+            }
             SaveStateSnapshot();
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
@@ -798,6 +1147,8 @@ struct ClusterDirectoryServer::Impl {
                     if (vec.empty()) shard.segments.erase(it);
                 }
             }
+            RecordMutation("X\t" + kv["node_id"] + "\t" + head_opt->ToHex() + "\t" + tail_opt->ToHex(),
+                           NowMs(), 0);
             SaveStateSnapshot();
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
@@ -856,6 +1207,7 @@ struct ClusterDirectoryServer::Impl {
                 return BuildHttpResponse(400, "Bad Request", "missing key or node_id\n", keep_alive);
             }
             RemoveNodeBlocksFromShards(FindNodeSlot(node_id), {*key_opt});
+            RecordMutation("U\t" + node_id + "\t" + key_opt->ToHex(), NowMs(), 0);
             SaveStateSnapshot();
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
@@ -874,6 +1226,10 @@ struct ClusterDirectoryServer::Impl {
                 }
             }
             RemoveNodeBlocksFromShards(FindNodeSlot(node_id), keys);
+            const std::uint64_t unreg_now = NowMs();
+            for (const auto& k : keys) {
+                RecordMutation("U\t" + node_id + "\t" + k.ToHex(), unreg_now, 0);
+            }
             SaveStateSnapshot();
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
         }
@@ -1221,6 +1577,24 @@ StatusOr<std::unique_ptr<ClusterDirectoryServer>> ClusterDirectoryServer::Start(
     impl->listen_fd.store(fd, std::memory_order_release);
     impl->running.store(true, std::memory_order_release);
     impl->accept_thread = std::thread([raw = impl.get()] { raw->AcceptLoop(); });
+
+    if (!impl->cfg.peer_endpoints.empty() && impl->cfg.peer_sync_interval_ms > 0) {
+        const std::string self_ep =
+            "http://" + impl->cfg.bind_host + ":" + std::to_string(impl->actual_port);
+        impl->peer_sync_thread = std::thread([raw = impl.get(), self_ep] {
+            while (true) {
+                {
+                    std::unique_lock<std::mutex> lk(raw->peer_sync_mu);
+                    raw->peer_sync_cv.wait_for(
+                        lk,
+                        std::chrono::milliseconds(raw->cfg.peer_sync_interval_ms),
+                        [raw] { return raw->peer_sync_stop; });
+                    if (raw->peer_sync_stop) return;
+                }
+                (void)raw->SyncFromPeersOnce(self_ep);
+            }
+        });
+    }
     return std::unique_ptr<ClusterDirectoryServer>(new ClusterDirectoryServer(std::move(impl)));
 }
 
@@ -1232,8 +1606,24 @@ std::uint16_t ClusterDirectoryServer::Port() const noexcept {
     return impl_->actual_port;
 }
 
+std::uint64_t ClusterDirectoryServer::MutationSeq() const noexcept {
+    return impl_->mutation_seq.load(std::memory_order_acquire);
+}
+
+Status ClusterDirectoryServer::SyncFromPeersOnce() {
+    return impl_->SyncFromPeersOnce(Endpoint());
+}
+
 void ClusterDirectoryServer::Stop() {
     if (!impl_) return;
+    {
+        std::lock_guard<std::mutex> lk(impl_->peer_sync_mu);
+        impl_->peer_sync_stop = true;
+    }
+    impl_->peer_sync_cv.notify_all();
+    if (impl_->peer_sync_thread.joinable()) {
+        impl_->peer_sync_thread.join();
+    }
     if (impl_->running.exchange(false, std::memory_order_acq_rel)) {
         if (impl_->accept_thread.joinable()) {
             impl_->accept_thread.join();

@@ -97,7 +97,7 @@ def main() -> int:
             print("\n=== Multi-Model Block-Size Performance Matrix ===")
             subprocess.run([str(build_dir / "kvcache_bench"), "--matrix"], check=True)
 
-        print("\n[PASS] Fast regression (13 suites + Go CGO + 16-SLA perf gate + -Werror) clean!")
+        print("\n[PASS] Fast regression (14 suites + Go CGO + 18-SLA perf gate + -Werror) clean!")
         return 0
 
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")

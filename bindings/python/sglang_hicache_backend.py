@@ -6,7 +6,7 @@ Supports both byte-buffer RadixCache interfaces and direct zero-copy PyTorch
 from __future__ import annotations
 
 from typing import Any, List, Optional
-from kvcache_py import KVCacheClient
+from kvcache_py import AsyncLoadHandle, KVCacheClient
 
 
 class SGLangHiCacheBackend:
@@ -94,6 +94,26 @@ class SGLangHiCacheBackend:
     ) -> int:
         keys = [self._to_key(s) for s in key_strs]
         return self.client.load_paged_tensors(
+            keys,
+            k_pool,
+            block_ids,
+            page_stride_bytes=page_stride_bytes,
+            page_copy_bytes=page_copy_bytes,
+            v_tensor_or_ptr=v_pool,
+        )
+
+    def start_load_into_paged_tensors_async(
+        self,
+        key_strs: List[str],
+        k_pool: Any,
+        block_ids: List[int],
+        page_stride_bytes: int,
+        page_copy_bytes: int = 0,
+        v_pool: Any = None,
+    ) -> AsyncLoadHandle:
+        """Dispatches non-blocking C++ background fetch + scatter for layer-wise compute overlap."""
+        keys = [self._to_key(s) for s in key_strs]
+        return self.client.load_paged_tensors_async(
             keys,
             k_pool,
             block_ids,

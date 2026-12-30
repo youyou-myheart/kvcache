@@ -20,7 +20,25 @@ void PrintUsage(const char* prog) {
               << "  --listen=HOST:PORT       Bind address (default: 0.0.0.0:9200)\n"
               << "  --lease-ttl-ms=N         Default node/block lease TTL in ms (default: 15000)\n"
               << "  --load-penalty=F         PrefixAffinityRouter load penalty weight (default: 4.0)\n"
+              << "  --state-file=PATH        Snapshot persistence file path across restarts\n"
+              << "  --peers=URL1,URL2        HA peer master endpoints for anti-entropy delta sync\n"
+              << "  --sync-interval-ms=N     Background peer anti-entropy interval in ms (default: 500)\n"
               << "  --help                   Show this help message\n";
+}
+
+std::vector<std::string> SplitCsvUrls(const std::string& s) {
+    std::vector<std::string> out;
+    std::size_t start = 0;
+    while (start < s.size()) {
+        auto comma = s.find(',', start);
+        const std::string tok = (comma == std::string::npos)
+            ? s.substr(start)
+            : s.substr(start, comma - start);
+        if (!tok.empty()) out.push_back(tok);
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return out;
 }
 
 }  // namespace
@@ -51,6 +69,10 @@ int main(int argc, char** argv) {
             cfg.router_load_penalty_weight = std::stod(arg.substr(15));
         } else if (arg.rfind("--state-file=", 0) == 0) {
             cfg.state_file = arg.substr(13);
+        } else if (arg.rfind("--peers=", 0) == 0) {
+            cfg.peer_endpoints = SplitCsvUrls(arg.substr(8));
+        } else if (arg.rfind("--sync-interval-ms=", 0) == 0) {
+            cfg.peer_sync_interval_ms = static_cast<std::uint32_t>(std::stoul(arg.substr(19)));
         }
     }
 

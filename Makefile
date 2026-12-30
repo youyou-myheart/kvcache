@@ -33,6 +33,7 @@ CAPI_SRCS := src/capi/kvcache_c.cpp
 
 LIB_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/obj/%.o,$(LIB_SRCS))
 CAPI_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/obj/%.o,$(CAPI_SRCS))
+ALL_DEPS := $(LIB_OBJS:.o=.d) $(CAPI_OBJS:.o=.d)
 
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
@@ -60,15 +61,18 @@ V4_BIN := $(BUILD_DIR)/kvcache_v4_test
 V5_BIN := $(BUILD_DIR)/kvcache_v5_test
 FUZZ_BIN := $(BUILD_DIR)/kvcache_fuzz_stress_test
 PROD_BIN := $(BUILD_DIR)/kvcache_prod_scenarios_test
+V6_BIN := $(BUILD_DIR)/kvcache_v6_test
 BENCH_BIN := $(BUILD_DIR)/kvcache_bench
 
 .PHONY: all test bench clean
 
-all: $(LIB_STATIC) $(LIB_CAPI) $(MASTER_BIN) $(CLI_BIN) $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3_BIN) $(V4_BIN) $(V5_BIN) $(FUZZ_BIN) $(PROD_BIN) $(BENCH_BIN)
+all: $(LIB_STATIC) $(LIB_CAPI) $(MASTER_BIN) $(CLI_BIN) $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3_BIN) $(V4_BIN) $(V5_BIN) $(FUZZ_BIN) $(PROD_BIN) $(V6_BIN) $(BENCH_BIN)
 
 $(BUILD_DIR)/obj/%.o: src/%.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+-include $(ALL_DEPS)
 
 $(LIB_STATIC): $(LIB_OBJS)
 	@mkdir -p $(dir $@)
@@ -129,11 +133,15 @@ $(PROD_BIN): tests/kvcache_production_scenarios_test.cpp $(LIB_STATIC) $(CAPI_OB
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_production_scenarios_test.cpp $(CAPI_OBJS) $(LIB_STATIC) $(LDFLAGS) $(DL_LIBS)
 
+$(V6_BIN): tests/kvcache_v6_mainstream_gaps_test.cpp $(LIB_STATIC) $(CAPI_OBJS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_v6_mainstream_gaps_test.cpp $(CAPI_OBJS) $(LIB_STATIC) $(LDFLAGS) $(DL_LIBS)
+
 $(BENCH_BIN): benchmarks/kvcache_bench.cpp $(LIB_STATIC)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ benchmarks/kvcache_bench.cpp $(LIB_STATIC) $(LDFLAGS) $(DL_LIBS)
 
-test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3_BIN) $(V4_BIN) $(V5_BIN) $(FUZZ_BIN) $(PROD_BIN)
+test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3_BIN) $(V4_BIN) $(V5_BIN) $(FUZZ_BIN) $(PROD_BIN) $(V6_BIN)
 	./$(TEST_BIN)
 	./$(FAULT_BIN)
 	./$(E2E_BIN)
@@ -145,6 +153,7 @@ test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3
 	./$(V5_BIN)
 	./$(FUZZ_BIN)
 	./$(PROD_BIN)
+	./$(V6_BIN)
 
 bench: $(BENCH_BIN)
 	./$(BENCH_BIN)

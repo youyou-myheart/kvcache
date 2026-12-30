@@ -35,6 +35,8 @@ THRESHOLDS = {
     "dir_sharded_lookup_klocs_s": ("min", 25.0),       # >= 25,000 blocks/s sharded directory batch lookup
     "codec_int8_mib_s": ("min", 80.0),                 # >= 80 MiB/s INT8 quant encode+decode round-trip
     "codec_int8_ratio": ("min", 3.0),                  # >= 3.0x INT8 quantization compression ratio
+    "codec_fp8_mib_s": ("min", 80.0),                  # >= 80 MiB/s OCP FP8 E4M3 encode+decode round-trip
+    "codec_int4_ratio": ("min", 5.5),                  # >= 5.5x KIVI Asymmetric INT4 compression ratio
 }
 
 
@@ -82,7 +84,7 @@ def main() -> int:
         "p2p_get_mib_s", "p2p_get_us", "p2p_get_p99_us",
         "rdma_pd_push_mib_s", "prefix_segment_get_mib_s",
         "paged_tensor_mib_s", "dir_batch_reg_klocs_s", "dir_sharded_lookup_klocs_s",
-        "codec_int8_mib_s", "codec_int8_ratio",
+        "codec_int8_mib_s", "codec_int8_ratio", "codec_fp8_mib_s", "codec_int4_ratio",
     )
     medians = {k: round(statistics.median(item[k] for item in raw_results), 3) for k in metric_keys}
 

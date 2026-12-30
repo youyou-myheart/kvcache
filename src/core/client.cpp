@@ -280,6 +280,7 @@ StatusOr<ClientOptions> ParseClientOptionsDsl(std::string_view dsl) {
         else if (k == "metrics_listen" || k == "metrics") opts.metrics_listen = v;
         else if (k == "compression") opts.compression = v;
         else if (k == "write_policy") opts.write_policy = v;
+        else if (k == "direct_io") opts.direct_io = (v == "1" || v == "true" || v == "on" || v == "yes");
         else if (k == "node_id") opts.node_id = v;
         else return Status::InvalidArgument("unknown ClientOptions key: " + k);
     }
@@ -328,6 +329,7 @@ StatusOr<std::unique_ptr<Client>> Client::Open(const ClientOptions& opts) {
             const std::size_t per_disk = ecfg.l2.max_bytes / opts.disks.size();
             ecfg.l2.segment_bytes = std::clamp<std::size_t>(
                 per_disk / 4, 256ULL * 1024ULL, 64ULL * 1024ULL * 1024ULL);
+            ecfg.l2.use_direct_io = opts.direct_io;
             resolved_l2_bytes = ecfg.l2.max_bytes;
         }
     }
@@ -335,7 +337,10 @@ StatusOr<std::unique_ptr<Client>> Client::Open(const ClientOptions& opts) {
     std::string comp = Trim(opts.compression);
     if (comp == "lz" || comp == "lz_fast") ecfg.l2_l3_compression = CompressionType::kLzFast;
     else if (comp == "int8" || comp == "int8_quant") ecfg.l2_l3_compression = CompressionType::kInt8Quant;
-    else if (comp.empty() || comp == "none") ecfg.l2_l3_compression = CompressionType::kNone;
+    else if (comp == "fp8" || comp == "fp8_e4m3") ecfg.l2_l3_compression = CompressionType::kFp8E4M3;
+    else if (comp == "int4" || comp == "int4_asym" || comp == "kivi_int4") {
+        ecfg.l2_l3_compression = CompressionType::kAsymInt4;
+    } else if (comp.empty() || comp == "none") ecfg.l2_l3_compression = CompressionType::kNone;
     else return Status::InvalidArgument("unknown compression option: " + comp);
 
     std::string wp = Trim(opts.write_policy);
@@ -400,6 +405,10 @@ StatusOr<std::unique_ptr<Client>> Client::Open(const ClientOptions& opts) {
 
     auto eng_or = KVCacheEngine::Create(ecfg, std::move(l3), std::move(dir), std::move(p2p));
     if (!eng_or.ok()) return eng_or.status();
+
+    const auto init_stats = eng_or.value()->Stats();
+    res.l2_direct_io = init_stats.l2_direct_io_active;
+    res.l2_io_uring = init_stats.l2_io_uring_active;
 
     auto client = std::unique_ptr<Client>(new Client(std::move(eng_or).value(), std::move(res)));
     if (!Trim(opts.metrics_listen).empty()) {
@@ -553,6 +562,130 @@ std::vector<StatusOr<std::string>> Client::BatchGetStr(std::span<const std::stri
         } else {
             out.emplace_back(std::string(
                 reinterpret_cast<const char*>(r.buffer.data()), r.buffer.size()));
+        }
+    }
+    return out;
+}
+
+std::future<std::vector<StatusOr<std::string>>> Client::BatchGetAsyncStr(
+    std::vector<std::string> keys) {
+    std::vector<BlockKey> bks;
+    bks.reserve(keys.size());
+    for (const auto& k : keys) bks.push_back(HashStringToBlockKey(k));
+
+    auto eng_fut = engine_->BatchGetAsync(std::move(bks));
+    return std::async(std::launch::deferred, [fut = std::move(eng_fut)]() mutable {
+        auto res = fut.get();
+        std::vector<StatusOr<std::string>> out;
+        out.reserve(res.size());
+        for (auto& r : res) {
+            if (!r.status.ok()) {
+                out.emplace_back(r.status);
+            } else {
+                out.emplace_back(std::string(
+                    reinterpret_cast<const char*>(r.buffer.data()), r.buffer.size()));
+            }
+        }
+        return out;
+    });
+}
+
+Status Client::PutRagChunk(std::string_view namespace_id,
+                           std::string_view model_id,
+                           std::string_view kv_layout_sig,
+                           std::span<const std::int32_t> chunk_tokens,
+                           std::span<const std::byte> kv_payload,
+                           std::uint16_t layer_group_id) {
+    if (chunk_tokens.empty() || kv_payload.empty()) {
+        return Status::InvalidArgument("PutRagChunk requires non-empty tokens and payload");
+    }
+    auto buf_or = engine_->AllocateBuffer(kv_payload.size());
+    if (!buf_or.ok()) return buf_or.status();
+    BufferHandle buf = std::move(buf_or).value();
+    std::memcpy(buf.data(), kv_payload.data(), kv_payload.size());
+
+    ChunkKeyParams cp{namespace_id, model_id, kv_layout_sig, layer_group_id, chunk_tokens};
+    return engine_->Put(ComputeChunkBlockKey(cp), std::move(buf));
+}
+
+std::vector<StatusOr<std::vector<std::byte>>> Client::BatchGetRagChunks(
+    std::string_view namespace_id,
+    std::string_view model_id,
+    std::string_view kv_layout_sig,
+    std::span<const std::span<const std::int32_t>> chunks_tokens,
+    std::uint16_t layer_group_id) {
+    std::vector<BlockKey> keys;
+    keys.reserve(chunks_tokens.size());
+    for (const auto& toks : chunks_tokens) {
+        ChunkKeyParams cp{namespace_id, model_id, kv_layout_sig, layer_group_id, toks};
+        keys.push_back(ComputeChunkBlockKey(cp));
+    }
+
+    auto res = engine_->BatchGet(keys);
+    std::vector<StatusOr<std::vector<std::byte>>> out;
+    out.reserve(res.size());
+    for (auto& r : res) {
+        if (!r.status.ok()) {
+            out.emplace_back(r.status);
+        } else {
+            out.emplace_back(std::vector<std::byte>(
+                r.buffer.data(), r.buffer.data() + r.buffer.size()));
+        }
+    }
+    return out;
+}
+
+Status Client::PutHybridCheckpointStr(
+    std::string_view prefix_tail_key,
+    std::string_view recurrent_state,
+    std::span<const std::pair<std::string_view, std::string_view>> window_kvs,
+    std::string_view state_tag) {
+    if (recurrent_state.empty()) {
+        return Status::InvalidArgument("PutHybridCheckpointStr recurrent_state cannot be empty");
+    }
+    auto st_buf_or = engine_->AllocateBuffer(recurrent_state.size());
+    if (!st_buf_or.ok()) return st_buf_or.status();
+    BufferHandle st_buf = std::move(st_buf_or).value();
+    std::memcpy(st_buf.data(), recurrent_state.data(), recurrent_state.size());
+
+    std::vector<PutItem> kv_items;
+    kv_items.reserve(window_kvs.size());
+    for (const auto& [k, v] : window_kvs) {
+        if (v.empty()) return Status::InvalidArgument("window KV value cannot be empty");
+        auto b_or = engine_->AllocateBuffer(v.size());
+        if (!b_or.ok()) return b_or.status();
+        BufferHandle b = std::move(b_or).value();
+        std::memcpy(b.data(), v.data(), v.size());
+        kv_items.push_back(PutItem{HashStringToBlockKey(k), std::move(b), {}});
+    }
+
+    return engine_->PutHybridCheckpoint(
+        HashStringToBlockKey(prefix_tail_key), std::move(st_buf), kv_items, state_tag);
+}
+
+StatusOr<HybridClientRestore> Client::RestoreHybridCheckpointStr(
+    std::span<const std::string_view> prefix_keys,
+    std::size_t swa_window_blocks,
+    std::string_view state_tag) {
+    std::vector<BlockKey> bks;
+    bks.reserve(prefix_keys.size());
+    for (auto sv : prefix_keys) bks.push_back(HashStringToBlockKey(sv));
+
+    auto r_or = engine_->RestoreHybridCheckpoint(bks, swa_window_blocks, state_tag);
+    if (!r_or.ok()) return r_or.status();
+    const auto& r = r_or.value();
+
+    HybridClientRestore out;
+    out.matched_prefix_blocks = r.matched_prefix_blocks;
+    out.window_start_block = r.window_start_block;
+    if (r.matched_prefix_blocks > 0 && r.recurrent_state.status.ok()) {
+        out.recurrent_state.assign(
+            reinterpret_cast<const char*>(r.recurrent_state.buffer.data()),
+            r.recurrent_state.buffer.size());
+        out.window_kv_blocks.reserve(r.window_kv_blocks.size());
+        for (const auto& kb : r.window_kv_blocks) {
+            out.window_kv_blocks.emplace_back(
+                reinterpret_cast<const char*>(kb.buffer.data()), kb.buffer.size());
         }
     }
     return out;

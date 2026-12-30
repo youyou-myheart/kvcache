@@ -56,11 +56,14 @@ struct ClientOptions {
     // (e.g. "0.0.0.0:9201" or "127.0.0.1:0"). Empty = disabled.
     std::string metrics_listen;
 
-    // Optional L2/L3 compression: "none", "lz", or "int8".
+    // Optional L2/L3 compression: "none", "lz", "int8", "fp8", or "int4".
     std::string compression = "none";
 
     // Optional write policy: "async" (default), "spill", or "sync".
     std::string write_policy = "async";
+
+    // Optional L2 4KiB sector-aligned Direct I/O (Linux O_DIRECT / macOS F_NOCACHE) to bypass OS PageCache.
+    bool direct_io = false;
 
     // Auto-generated as "<hostname>-<pid>" if empty.
     std::string node_id;
@@ -72,12 +75,21 @@ struct ResolvedResources {
     std::size_t shm_memory_bytes = 0;
     std::size_t l2_disk_bytes = 0;
     std::vector<std::string> l2_disk_paths;
+    bool l2_direct_io = false;
+    bool l2_io_uring = false;
     std::string l3_backend_name;
     std::string p2p_listen_endpoint;
     std::string p2p_transport_mode;
     bool rdma_enabled = false;
     std::string master_endpoint;
     std::string metrics_listen_endpoint;
+};
+
+struct HybridClientRestore {
+    std::size_t matched_prefix_blocks = 0;
+    std::size_t window_start_block = 0;
+    std::string recurrent_state;
+    std::vector<std::string> window_kv_blocks;
 };
 
 // High-level ergonomic SDK Client wrapping KVCacheEngine.
@@ -107,8 +119,37 @@ public:
     StatusOr<std::vector<std::byte>> Get(std::string_view key, Tier* out_tier = nullptr);
     StatusOr<std::string> GetStr(std::string_view key, Tier* out_tier = nullptr);
     std::vector<StatusOr<std::string>> BatchGetStr(std::span<const std::string_view> keys);
+    std::future<std::vector<StatusOr<std::string>>> BatchGetAsyncStr(
+        std::vector<std::string> keys);
     StatusOr<std::size_t> GetInto(std::string_view key, void* dst, std::size_t dst_cap,
                                   Tier* out_tier = nullptr);
+
+    // Position-Independent RAG Chunk Cache APIs (CacheBlend-style arbitrary chunk order reuse):
+    Status PutRagChunk(std::string_view namespace_id,
+                       std::string_view model_id,
+                       std::string_view kv_layout_sig,
+                       std::span<const std::int32_t> chunk_tokens,
+                       std::span<const std::byte> kv_payload,
+                       std::uint16_t layer_group_id = 0xFFFF);
+
+    std::vector<StatusOr<std::vector<std::byte>>> BatchGetRagChunks(
+        std::string_view namespace_id,
+        std::string_view model_id,
+        std::string_view kv_layout_sig,
+        std::span<const std::span<const std::int32_t>> chunks_tokens,
+        std::uint16_t layer_group_id = 0xFFFF);
+
+    // Hybrid Mamba/Linear-Attention + Sliding-Window Attention (SWA) Checkpoint APIs:
+    Status PutHybridCheckpointStr(
+        std::string_view prefix_tail_key,
+        std::string_view recurrent_state,
+        std::span<const std::pair<std::string_view, std::string_view>> window_kvs,
+        std::string_view state_tag = "mamba_ssm_v1");
+
+    StatusOr<HybridClientRestore> RestoreHybridCheckpointStr(
+        std::span<const std::string_view> prefix_keys,
+        std::size_t swa_window_blocks = 0,
+        std::string_view state_tag = "mamba_ssm_v1");
 
     // Zero-copy read returning pinned L1 slab handle directly.
     StatusOr<BufferHandle> GetZeroCopy(std::string_view key, Tier* out_tier = nullptr);

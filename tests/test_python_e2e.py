@@ -386,6 +386,72 @@ class TestKVCachePythonE2E(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cli.save_paged_tensors([b"0" * 32], 0x1000, [0, 1], 1024)
 
+    def test_v6_async_layer_pipeline_and_rag_rope_chunks(self):
+        """Verifies non-blocking C++ layer-by-layer async prefetching, RAG chunks & RoPE shift."""
+        lib_path = resolve_lib_path()
+        with tempfile.TemporaryDirectory(prefix="kvcache_py_v6_") as tmp:
+            nvme = os.path.join(tmp, "nvme")
+            dsl = f"memory=16MiB;disks={nvme};disk_quota=16MiB;direct_io=true;compression=fp8;write_policy=sync"
+            with open_client(dsl, lib_path=lib_path) as cli:
+                vllm = VllmKVCacheConnector(cli, "v6-ns", "qwen3-next", "fp32", block_size=4)
+                tokens = list(range(16))  # 4 blocks
+                page_bytes = 256  # 64 float32s
+
+                # Save 4 layers into paged pools and overlap Layer L+1 async C++ fetch!
+                layer_src_pools = []
+                for layer_id in range(4):
+                    buf = (ctypes.c_float * (4 * 64))()
+                    for idx in range(4 * 64):
+                        buf[idx] = float((layer_id + 1) * 0.25 + (idx % 17) * 0.05)
+                    layer_src_pools.append(buf)
+                    self.assertEqual(
+                        vllm.save_kv_layer_from_paged_tensors(
+                            tokens, buf, [0, 1, 2, 3], page_bytes, layer_group_id=layer_id
+                        ),
+                        4,
+                    )
+
+                # Pipeline: kick off Layer 0 & Layer 1 async loads before awaiting Layer 0!
+                layer_dst_pools = [(ctypes.c_float * (4 * 64))() for _ in range(4)]
+                vllm.start_load_kv_to_paged_tensors(
+                    "req-pipe", tokens, layer_dst_pools[0], [3, 2, 1, 0], page_bytes, layer_group_id=0
+                )
+                for layer_id in range(4):
+                    if layer_id + 1 < 4:
+                        vllm.start_load_kv_to_paged_tensors(
+                            "req-pipe",
+                            tokens,
+                            layer_dst_pools[layer_id + 1],
+                            [3, 2, 1, 0],
+                            page_bytes,
+                            layer_group_id=layer_id + 1,
+                        )
+                    hits = vllm.wait_for_paged_layer_load("req-pipe", layer_group_id=layer_id, timeout_ms=5000)
+                    self.assertEqual(hits, 4)
+                    # Block 0 in src was scattered into block 3 in dst ([3, 2, 1, 0])
+                    self.assertAlmostEqual(layer_dst_pools[layer_id][3 * 64], layer_src_pools[layer_id][0], places=2)
+
+                # SGLang async paged load handle
+                sgl = SGLangHiCacheBackend(cli, "sgl-v6", "qwen3", "fp32")
+                sgl.set_from_paged_tensors(["rk0", "rk1"], layer_src_pools[0], [0, 1], page_bytes)
+                sgl_dst = (ctypes.c_float * (2 * 64))()
+                with sgl.start_load_into_paged_tensors_async(["rk0", "rk1"], sgl_dst, [1, 0], page_bytes) as h:
+                    self.assertEqual(h.wait(5000), 2)
+                self.assertAlmostEqual(sgl_dst[1 * 64], layer_src_pools[0][0], places=2)
+
+                # Position-independent RAG chunk + RoPE delta shift (+128 -> -128 round-trip identity!)
+                doc_tokens = [501, 502, 503, 504]
+                k_chunk = (ctypes.c_float * 64)(*[float(i + 1) * 0.1 for i in range(64)])
+                orig_vals = list(k_chunk)
+                vllm.save_rag_chunk(doc_tokens, ctypes.string_at(ctypes.addressof(k_chunk), 256))
+                loaded_raw = vllm.load_rag_chunk(doc_tokens)
+                self.assertIsNotNone(loaded_raw)
+                restored_k = (ctypes.c_float * 64).from_buffer_copy(loaded_raw)
+                cli.rope_shift_f32(restored_k, num_tokens=4, num_kv_heads=2, head_dim=8, cached_start_pos=0, target_start_pos=128)
+                cli.rope_shift_f32(restored_k, num_tokens=4, num_kv_heads=2, head_dim=8, cached_start_pos=128, target_start_pos=0)
+                for a, b in zip(orig_vals, list(restored_k)):
+                    self.assertAlmostEqual(a, b, places=2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,10 +1,13 @@
 #include "kvcache/kvcache_c.h"
 #include "kvcache/client.hpp"
+#include "kvcache/codec.hpp"
 #include "kvcache/kvcache.hpp"
 #include "kvcache/transfer.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -21,6 +24,20 @@ struct kvcache_engine_t {
 
 struct kvcache_buffer_t {
     kvcache::BufferHandle handle;
+};
+
+struct kvcache_async_req_t {
+    kvcache_engine_t* owner = nullptr;
+    std::future<std::vector<kvcache::GetResult>> future;
+    std::vector<kvcache::GetResult> results;
+    bool completed = false;
+    bool is_paged_scatter = false;
+    void* k_base_ptr = nullptr;
+    void* v_base_ptr = nullptr;
+    std::vector<int32_t> block_ids;
+    size_t page_stride_bytes = 0;
+    size_t page_copy_bytes = 0;
+    size_t hit_blocks = 0;
 };
 
 namespace {
@@ -74,6 +91,8 @@ int kvcache_c_create(const kvcache_c_config_t* cfg, kvcache_engine_t** out_engin
 
     if (cfg->compression_type == 1) ec.l2_l3_compression = kvcache::CompressionType::kLzFast;
     else if (cfg->compression_type == 2) ec.l2_l3_compression = kvcache::CompressionType::kInt8Quant;
+    else if (cfg->compression_type == 3) ec.l2_l3_compression = kvcache::CompressionType::kFp8E4M3;
+    else if (cfg->compression_type == 4) ec.l2_l3_compression = kvcache::CompressionType::kAsymInt4;
     else ec.l2_l3_compression = kvcache::CompressionType::kNone;
 
     std::vector<std::shared_ptr<kvcache::IStorageBackend>> l3_tiers;
@@ -589,6 +608,190 @@ int kvcache_c_get_prefix_segment(
     }
     *out_hit_blocks = hits;
     return 0;
+}
+
+void kvcache_c_compute_chunk_key(
+    const char* namespace_id,
+    const char* model_id,
+    const char* kv_layout_sig,
+    uint16_t layer_group_id,
+    const int32_t* token_ids,
+    size_t num_tokens,
+    uint8_t out_key_32[32]) {
+    kvcache::ChunkKeyParams p;
+    p.namespace_id = namespace_id ? namespace_id : "";
+    p.model_id = model_id ? model_id : "";
+    p.kv_layout_sig = kv_layout_sig ? kv_layout_sig : "";
+    p.layer_group_id = layer_group_id;
+    if (token_ids && num_tokens > 0) p.token_ids = {token_ids, num_tokens};
+    const auto key = kvcache::ComputeChunkBlockKey(p);
+    std::memcpy(out_key_32, key.bytes.data(), 32);
+}
+
+int kvcache_c_rope_shift_f32(
+    float* key_tensor,
+    uint32_t num_tokens,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    int64_t cached_start_pos,
+    int64_t target_start_pos,
+    float rope_theta,
+    int neox_half_split_style) {
+    if (!key_tensor) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    const size_t total = static_cast<size_t>(num_tokens) * num_kv_heads * head_dim;
+    auto st = kvcache::RopePositionConverter::ShiftKeyChunkFp32(
+        {key_tensor, total},
+        num_tokens,
+        num_kv_heads,
+        head_dim,
+        cached_start_pos,
+        target_start_pos,
+        rope_theta,
+        neox_half_split_style != 0);
+    return static_cast<int>(st.code());
+}
+
+int kvcache_c_batch_get_buffers_async(
+    kvcache_engine_t* engine,
+    const uint8_t* packed_keys_32,
+    size_t num_blocks,
+    kvcache_async_req_t** out_req) {
+    if (!engine || !out_req || (num_blocks > 0 && !packed_keys_32)) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    std::vector<kvcache::BlockKey> keys;
+    keys.reserve(num_blocks);
+    for (size_t i = 0; i < num_blocks; ++i) {
+        keys.push_back(KeyFromRaw(packed_keys_32 + i * 32));
+    }
+    auto* req = new kvcache_async_req_t();
+    req->owner = engine;
+    req->future = engine->RawEngine()->BatchGetAsync(std::move(keys));
+    *out_req = req;
+    return 0;
+}
+
+int kvcache_c_load_paged_tensors_async(
+    kvcache_engine_t* engine,
+    const uint8_t* packed_keys_32,
+    size_t num_blocks,
+    void* k_base_ptr,
+    void* v_base_ptr,
+    const int32_t* block_ids,
+    size_t page_stride_bytes,
+    size_t page_copy_bytes,
+    kvcache_async_req_t** out_req) {
+    if (!engine || !out_req) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    if (num_blocks > 0 && (!packed_keys_32 || !k_base_ptr || !block_ids || page_stride_bytes == 0)) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    std::vector<kvcache::BlockKey> keys;
+    keys.reserve(num_blocks);
+    for (size_t i = 0; i < num_blocks; ++i) {
+        keys.push_back(KeyFromRaw(packed_keys_32 + i * 32));
+    }
+    auto* req = new kvcache_async_req_t();
+    req->owner = engine;
+    req->is_paged_scatter = true;
+    req->k_base_ptr = k_base_ptr;
+    req->v_base_ptr = v_base_ptr;
+    if (block_ids && num_blocks > 0) {
+        req->block_ids.assign(block_ids, block_ids + num_blocks);
+    }
+    req->page_stride_bytes = page_stride_bytes;
+    req->page_copy_bytes = (page_copy_bytes > 0) ? page_copy_bytes : page_stride_bytes;
+    req->future = engine->RawEngine()->BatchGetAsync(std::move(keys));
+    *out_req = req;
+    return 0;
+}
+
+int kvcache_c_async_is_ready(kvcache_async_req_t* req) {
+    if (!req) return 0;
+    if (req->completed) return 1;
+    if (!req->future.valid()) return 1;
+    return (req->future.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) ? 1 : 0;
+}
+
+int kvcache_c_async_wait(
+    kvcache_async_req_t* req,
+    uint32_t timeout_ms,
+    size_t* out_hit_blocks) {
+    if (!req) return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    if (!req->completed) {
+        if (req->future.valid()) {
+            if (timeout_ms > 0) {
+                auto st = req->future.wait_for(std::chrono::milliseconds(timeout_ms));
+                if (st != std::future_status::ready) {
+                    return static_cast<int>(kvcache::StatusCode::kTimeout);
+                }
+            }
+            req->results = req->future.get();
+        }
+        req->completed = true;
+
+        size_t contiguous_hits = 0;
+        for (size_t i = 0; i < req->results.size(); ++i) {
+            if (!req->results[i].status.ok() || req->results[i].buffer.empty()) break;
+            if (req->is_paged_scatter) {
+                const size_t expected = (req->v_base_ptr != nullptr)
+                    ? (req->page_copy_bytes * 2)
+                    : req->page_copy_bytes;
+                if (req->results[i].buffer.size() < expected || req->block_ids[i] < 0) break;
+
+                const size_t off = static_cast<size_t>(req->block_ids[i]) * req->page_stride_bytes;
+                std::vector<kvcache::PageSlice> slices;
+                slices.push_back({req->k_base_ptr, off, req->page_copy_bytes});
+                if (req->v_base_ptr != nullptr) {
+                    slices.push_back({req->v_base_ptr, off, req->page_copy_bytes});
+                }
+                if (!req->owner->transfer_engine
+                         .ScatterFromBuffer(req->results[i].buffer, slices)
+                         .ok()) {
+                    break;
+                }
+            }
+            ++contiguous_hits;
+        }
+        req->hit_blocks = contiguous_hits;
+    }
+    if (out_hit_blocks) *out_hit_blocks = req->hit_blocks;
+    return 0;
+}
+
+int kvcache_c_async_take_buffer(
+    kvcache_async_req_t* req,
+    size_t index,
+    kvcache_buffer_t** out_buf,
+    int* out_tier) {
+    if (!req || !out_buf) {
+        return static_cast<int>(kvcache::StatusCode::kInvalidArgument);
+    }
+    if (!req->completed) {
+        (void)kvcache_c_async_wait(req, 0, nullptr);
+    }
+    if (index >= req->results.size() || !req->results[index].status.ok() ||
+        req->results[index].buffer.empty()) {
+        *out_buf = nullptr;
+        if (out_tier) *out_tier = 0;
+        return static_cast<int>(kvcache::StatusCode::kNotFound);
+    }
+    if (out_tier) *out_tier = static_cast<int>(req->results[index].source_tier);
+    auto* wrap = new kvcache_buffer_t();
+    wrap->handle = std::move(req->results[index].buffer);
+    *out_buf = wrap;
+    return 0;
+}
+
+void kvcache_c_async_destroy(kvcache_async_req_t* req) {
+    if (!req) return;
+    if (!req->completed && req->future.valid()) {
+        (void)req->future.wait();
+    }
+    delete req;
 }
 
 }  // extern "C"

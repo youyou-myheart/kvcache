@@ -12,7 +12,9 @@ namespace kvcache {
 enum class CompressionType : std::uint8_t {
     kNone = 0,
     kLzFast = 1,        // Fast lossless byte-level compression
-    kInt8Quant = 2,     // Per-group symmetric INT8 quantization for float32 KV tensors
+    kInt8Quant = 2,     // Per-group symmetric INT8 quantization for float32 KV tensors (~3.76x)
+    kFp8E4M3 = 3,       // Per-group scaled OCP FP8 E4M3 quantization (~3.76x, outlier-resilient)
+    kAsymInt4 = 4,      // KIVI-style per-group asymmetric INT4 quantization (~6.4x ratio)
 };
 
 struct CodecStats {
@@ -31,6 +33,37 @@ public:
     static StatusOr<std::vector<std::byte>> Decompress(
         std::span<const std::byte> encoded,
         CompressionType* out_type = nullptr);
+
+    // KIVI (ICML'24) 2D Asymmetric 4-bit KV Tensor Quantizer:
+    // - `is_key_per_channel = true`: quantizes Key matrix [num_tokens, dim] PER-CHANNEL across
+    //   token groups to isolate extreme channel-wise activation outliers.
+    // - `is_key_per_channel = false`: quantizes Value matrix [num_tokens, dim] PER-TOKEN across
+    //   channel groups.
+    static StatusOr<std::vector<std::byte>> QuantizeKivi2dInt4Fp32(
+        std::span<const float> matrix,
+        std::uint32_t num_tokens,
+        std::uint32_t dim,
+        bool is_key_per_channel,
+        std::uint32_t group_size = 32);
+
+    static StatusOr<std::vector<float>> DequantizeKivi2dInt4Fp32(
+        std::span<const std::byte> encoded);
+};
+
+// Position-decoupled RAG Chunk RoPE Re-Encoder (CacheBlend-style):
+// Shifts a cached Key tensor [num_tokens, num_kv_heads, head_dim] from `cached_start_pos`
+// (e.g. 0) to `target_start_pos` via exact orthogonal rotation R(target_start_pos - cached_start_pos).
+class RopePositionConverter {
+public:
+    static Status ShiftKeyChunkFp32(
+        std::span<float> key_tensor,
+        std::uint32_t num_tokens,
+        std::uint32_t num_kv_heads,
+        std::uint32_t head_dim,
+        std::int64_t cached_start_pos,
+        std::int64_t target_start_pos,
+        float rope_theta = 10000.0f,
+        bool neox_half_split_style = true);
 };
 
 // TP-Agnostic KV layout descriptor: [tokens, num_kv_heads_local, head_dim]

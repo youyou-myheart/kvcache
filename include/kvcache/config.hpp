@@ -79,8 +79,10 @@ struct ObjectStoreConfig {
 struct AsyncPipelineConfig {
     std::size_t l2_worker_threads = 2;
     std::size_t l3_worker_threads = 4;
+    std::size_t async_fetch_threads = 4;
     std::size_t max_pending_l2_items = 4096;
     std::size_t max_pending_l3_items = 4096;
+    std::size_t max_pending_async_fetches = 1024;
     std::size_t negative_cache_capacity = 65536;
     std::uint32_t negative_cache_ttl_ms = 5000;
     std::uint32_t circuit_breaker_failure_threshold = 5;

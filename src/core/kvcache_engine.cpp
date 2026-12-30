@@ -189,6 +189,67 @@ private:
     std::vector<std::thread> workers_;
 };
 
+class AsyncJobPool {
+public:
+    AsyncJobPool(std::size_t num_threads, std::size_t max_queue_size)
+        : max_queue_size_(std::max<std::size_t>(max_queue_size, 16)) {
+        const std::size_t n = std::max<std::size_t>(num_threads, 1);
+        workers_.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            workers_.emplace_back([this] { Loop(); });
+        }
+    }
+
+    ~AsyncJobPool() { Stop(); }
+
+    bool Submit(std::function<void()> fn) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stopping_ || queue_.size() >= max_queue_size_) {
+                return false;
+            }
+            queue_.push_back(std::move(fn));
+        }
+        cv_.notify_one();
+        return true;
+    }
+
+    void Stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stopping_) return;
+            stopping_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+        workers_.clear();
+    }
+
+private:
+    void Loop() {
+        while (true) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this] { return stopping_ || !queue_.empty(); });
+                if (stopping_ && queue_.empty()) return;
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            if (job) job();
+        }
+    }
+
+    std::size_t max_queue_size_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> queue_;
+    bool stopping_ = false;
+    std::vector<std::thread> workers_;
+};
+
 }  // namespace
 
 struct KVCacheEngine::Impl {
@@ -204,6 +265,7 @@ struct KVCacheEngine::Impl {
     std::unique_ptr<NegativeCache> neg_cache;
     std::unique_ptr<BoundedBatchWorkerPool> l2_pool;
     std::unique_ptr<BoundedBatchWorkerPool> l3_pool;
+    std::unique_ptr<AsyncJobPool> async_fetch_pool;
 
     LatencyTracker l1_latency;
     LatencyTracker l2_latency;
@@ -236,6 +298,7 @@ struct KVCacheEngine::Impl {
     std::atomic<std::uint64_t> singleflight_dedup{0};
     std::atomic<std::uint64_t> negative_cache_hits{0};
     std::atomic<std::uint64_t> compressed_bytes_saved{0};
+    std::atomic<std::uint64_t> async_batch_gets{0};
     std::atomic<bool> shutdown_called{false};
 
     std::mutex hb_mu;
@@ -316,7 +379,7 @@ struct KVCacheEngine::Impl {
                 config.pipeline.max_pending_l2_items,
                 /*max_batch_size=*/16,
                 [this](std::vector<PendingTask>&& batch) {
-                    for (auto& t : batch) WriteL2(t.key, t.buffer);
+                    WriteL2Batch(std::move(batch));
                 },
                 &write_dropped);
         }
@@ -328,6 +391,9 @@ struct KVCacheEngine::Impl {
                 [this](std::vector<PendingTask>&& batch) { WriteL3Batch(std::move(batch)); },
                 &write_dropped);
         }
+        async_fetch_pool = std::make_unique<AsyncJobPool>(
+            config.pipeline.async_fetch_threads,
+            config.pipeline.max_pending_async_fetches);
 
         internal::MemoryTier::EvictionCallback evict_cb =
             [this](const BlockKey& k, BufferHandle buf) {
@@ -443,6 +509,25 @@ struct KVCacheEngine::Impl {
         BufferHandle to_store = MaybeCompress(buf);
         Status s = l2->Put(key, to_store);
         if (s.ok()) l2_writes.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void WriteL2Batch(const std::vector<PendingTask>& batch) {
+        if (!l2 || batch.empty()) return;
+        if (batch.size() == 1) {
+            WriteL2(batch[0].key, batch[0].buffer);
+            return;
+        }
+        std::vector<std::pair<BlockKey, BufferHandle>> items;
+        items.reserve(batch.size());
+        for (const auto& t : batch) {
+            if (t.buffer.empty()) continue;
+            items.emplace_back(t.key, MaybeCompress(t.buffer));
+        }
+        if (items.empty()) return;
+        Status s = l2->BatchPut(items);
+        if (s.ok()) {
+            l2_writes.fetch_add(items.size(), std::memory_order_relaxed);
+        }
     }
 
     void WriteL3Batch(std::vector<PendingTask> batch) {
@@ -882,12 +967,23 @@ std::vector<GetResult> KVCacheEngine::BatchGet(
         }
     }
 
-    // Pass 3: Local L2 NVMe
+    // Pass 3: Local L2 NVMe (batched across multi-disk stripes / Linux io_uring)
     if (!unresolved.empty() && opts.allow_l2 && impl_->l2) {
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<BlockKey> l2_keys;
+        l2_keys.reserve(unresolved.size());
+        for (std::size_t orig_idx : unresolved) l2_keys.push_back(keys[orig_idx]);
+
+        auto l2_res = impl_->l2->BatchGet(l2_keys, *impl_->slab_pool);
+        const double per_item_us =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0)
+                .count() /
+            static_cast<double>(std::max<std::size_t>(1, l2_keys.size()));
+
         std::vector<std::size_t> next_unresolved;
-        for (std::size_t orig_idx : unresolved) {
-            auto t0 = std::chrono::steady_clock::now();
-            auto r = impl_->l2->Get(keys[orig_idx], *impl_->slab_pool);
+        for (std::size_t j = 0; j < unresolved.size(); ++j) {
+            const std::size_t orig_idx = unresolved[j];
+            auto& r = l2_res[j];
             if (r.ok()) {
                 auto dec_or = impl_->MaybeDecompress(std::move(r).value());
                 if (dec_or.ok()) {
@@ -896,9 +992,7 @@ std::vector<GetResult> KVCacheEngine::BatchGet(
                         impl_->l1->Put(keys[orig_idx], buf, opts.priority);
                     }
                     impl_->l2_hits.fetch_add(1, std::memory_order_relaxed);
-                    impl_->l2_latency.RecordUs(std::chrono::duration<double, std::micro>(
-                                                   std::chrono::steady_clock::now() - t0)
-                                                   .count());
+                    impl_->l2_latency.RecordUs(per_item_us);
                     results[orig_idx] = {Status::Ok(), Tier::kL2Nvme, std::move(buf)};
                     continue;
                 }
@@ -1089,10 +1183,152 @@ Status KVCacheEngine::BatchPut(std::span<const PutItem> items) {
         if (impl_->l2_pool) impl_->l2_pool->EnqueueBatch(tasks);
         if (impl_->l3_pool) impl_->l3_pool->EnqueueBatch(std::move(tasks));
     } else if (impl_->config.write_policy == WritePolicy::kSyncWriteThrough) {
-        for (const auto& t : tasks) impl_->WriteL2(t.key, t.buffer);
+        impl_->WriteL2Batch(tasks);
         impl_->WriteL3Batch(std::move(tasks));
     }
     return Status::Ok();
+}
+
+std::future<std::vector<GetResult>> KVCacheEngine::BatchGetAsync(
+    std::vector<BlockKey> keys, const RequestOptions& opts) {
+    impl_->async_batch_gets.fetch_add(1, std::memory_order_relaxed);
+    auto prom = std::make_shared<std::promise<std::vector<GetResult>>>();
+    auto fut = prom->get_future();
+
+    auto job = [this, keys = std::move(keys), opts, prom]() {
+        prom->set_value(BatchGet(keys, opts));
+    };
+
+    if (!impl_->async_fetch_pool || !impl_->async_fetch_pool->Submit(job)) {
+        job();
+    }
+    return fut;
+}
+
+Status KVCacheEngine::PutHybridCheckpoint(const BlockKey& prefix_tail_key,
+                                          BufferHandle recurrent_state,
+                                          std::span<const PutItem> window_kv_items,
+                                          std::string_view state_tag,
+                                          const PutOptions& state_opts) {
+    if (recurrent_state.empty()) {
+        return Status::InvalidArgument("PutHybridCheckpoint recurrent_state cannot be empty");
+    }
+    std::vector<PutItem> combined;
+    combined.reserve(window_kv_items.size() + 1);
+    for (const auto& item : window_kv_items) {
+        if (item.buffer.empty()) {
+            return Status::InvalidArgument("PutHybridCheckpoint KV block cannot be empty");
+        }
+        combined.push_back(item);
+    }
+    combined.push_back(PutItem{
+        ComputeHybridStateKey(prefix_tail_key, state_tag),
+        std::move(recurrent_state),
+        state_opts,
+    });
+    return BatchPut(combined);
+}
+
+StatusOr<HybridMatchResult> KVCacheEngine::RestoreHybridCheckpoint(
+    std::span<const BlockKey> prefix_keys,
+    std::size_t swa_window_blocks,
+    std::string_view state_tag,
+    const RequestOptions& opts) {
+    HybridMatchResult out;
+    if (prefix_keys.empty()) return out;
+
+    const std::size_t n = prefix_keys.size();
+    std::vector<BlockKey> state_keys(n);
+    std::vector<bool> has_state(n, false);
+    std::vector<std::size_t> remote_probe_idx;
+
+    for (std::size_t i = 0; i < n; ++i) {
+        state_keys[i] = ComputeHybridStateKey(prefix_keys[i], state_tag);
+        if (impl_->l1->Exists(state_keys[i]) ||
+            (impl_->shm_l1 && impl_->shm_l1->Exists(state_keys[i])) ||
+            (opts.allow_l2 && impl_->l2 && impl_->l2->Exists(state_keys[i]))) {
+            has_state[i] = true;
+        } else {
+            remote_probe_idx.push_back(i);
+        }
+    }
+
+    if (!remote_probe_idx.empty() && opts.allow_peer_p2p && impl_->cluster_dir && impl_->p2p) {
+        std::vector<BlockKey> pkeys;
+        pkeys.reserve(remote_probe_idx.size());
+        for (std::size_t idx : remote_probe_idx) pkeys.push_back(state_keys[idx]);
+        auto batch_or = impl_->cluster_dir->BatchLookup(pkeys);
+        if (batch_or.ok()) {
+            const auto& lists = batch_or.value();
+            for (std::size_t j = 0; j < remote_probe_idx.size() && j < lists.size(); ++j) {
+                for (const auto& loc : lists[j]) {
+                    if (loc.node_id != impl_->config.node_id) {
+                        has_state[remote_probe_idx[j]] = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!remote_probe_idx.empty() && opts.allow_l3 && impl_->l3 && impl_->l3_cb->AllowRequest()) {
+        std::vector<BlockKey> l3_keys;
+        std::vector<std::size_t> l3_map;
+        for (std::size_t idx : remote_probe_idx) {
+            if (!has_state[idx] && !impl_->neg_cache->Contains(state_keys[idx])) {
+                l3_keys.push_back(state_keys[idx]);
+                l3_map.push_back(idx);
+            }
+        }
+        if (!l3_keys.empty()) {
+            IoContext io_ctx{opts.timeout_ms, opts.priority};
+            auto ex_or = impl_->l3->BatchExists(l3_keys, io_ctx);
+            if (ex_or.ok()) {
+                const auto& flags = ex_or.value();
+                for (std::size_t j = 0; j < l3_map.size() && j < flags.size(); ++j) {
+                    if (flags[j]) has_state[l3_map[j]] = true;
+                }
+            }
+        }
+    }
+
+    // Scan from longest prefix boundary downwards so we restore maximum context!
+    for (std::size_t t = n; t >= 1; --t) {
+        if (!has_state[t - 1]) continue;
+        const std::size_t win_start =
+            (swa_window_blocks > 0 && t > swa_window_blocks) ? (t - swa_window_blocks) : 0;
+        const std::size_t win_len = t - win_start;
+
+        std::vector<BlockKey> fetch_keys;
+        fetch_keys.reserve(1 + win_len);
+        fetch_keys.push_back(state_keys[t - 1]);
+        for (std::size_t b = win_start; b < t; ++b) {
+            fetch_keys.push_back(prefix_keys[b]);
+        }
+
+        auto fetched = BatchGet(fetch_keys, opts);
+        if (fetched.size() != fetch_keys.size() || !fetched[0].status.ok()) {
+            continue;
+        }
+        bool all_window_ok = true;
+        for (std::size_t j = 1; j < fetched.size(); ++j) {
+            if (!fetched[j].status.ok()) {
+                all_window_ok = false;
+                break;
+            }
+        }
+        if (!all_window_ok) continue;
+
+        out.matched_prefix_blocks = t;
+        out.window_start_block = win_start;
+        out.recurrent_state = std::move(fetched[0]);
+        out.window_kv_blocks.reserve(win_len);
+        for (std::size_t j = 1; j < fetched.size(); ++j) {
+            out.window_kv_blocks.push_back(std::move(fetched[j]));
+        }
+        return out;
+    }
+    return out;
 }
 
 Status KVCacheEngine::PutPrefixSegment(std::span<const BlockKey> keys,
@@ -1151,7 +1387,7 @@ Status KVCacheEngine::PutPrefixSegment(std::span<const BlockKey> keys,
         if (impl_->l2_pool) impl_->l2_pool->EnqueueBatch(tasks);
         if (impl_->l3_pool) impl_->l3_pool->EnqueueBatch(std::move(tasks));
     } else if (impl_->config.write_policy == WritePolicy::kSyncWriteThrough) {
-        for (const auto& t : tasks) impl_->WriteL2(t.key, t.buffer);
+        impl_->WriteL2Batch(tasks);
         impl_->WriteL3Batch(std::move(tasks));
     }
     return Status::Ok();
@@ -1386,6 +1622,8 @@ EngineStats KVCacheEngine::Stats() const {
         s.l2_entries = impl_->l2->EntryCount();
         s.l2_reclaims = impl_->l2->ReclaimCount();
         s.l2_reinsertions = impl_->l2->ReinsertionCount();
+        s.l2_direct_io_active = impl_->l2->DirectIoActive();
+        s.l2_io_uring_active = impl_->l2->IoUringActive();
     }
     s.l2_writes = impl_->l2_writes.load(std::memory_order_relaxed);
     s.l3_writes = impl_->l3_writes.load(std::memory_order_relaxed);
@@ -1402,6 +1640,7 @@ EngineStats KVCacheEngine::Stats() const {
     s.singleflight_dedup = impl_->singleflight_dedup.load(std::memory_order_relaxed);
     s.negative_cache_hits = impl_->negative_cache_hits.load(std::memory_order_relaxed);
     s.compressed_bytes_saved = impl_->compressed_bytes_saved.load(std::memory_order_relaxed);
+    s.async_batch_gets = impl_->async_batch_gets.load(std::memory_order_relaxed);
     s.l3_circuit_open = impl_->l3_cb->IsOpen();
     return s;
 }
@@ -1420,6 +1659,7 @@ Status KVCacheEngine::Shutdown() {
     if (!impl_->shutdown_called.compare_exchange_strong(expected, true)) {
         return Status::Ok();
     }
+    if (impl_->async_fetch_pool) impl_->async_fetch_pool->Stop();
     impl_->StopHeartbeatLoop();
     if (impl_->cluster_dir && impl_->p2p) {
         (void)impl_->cluster_dir->NodeLeave(impl_->config.node_id);

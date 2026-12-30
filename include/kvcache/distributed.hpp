@@ -262,10 +262,15 @@ struct DirectoryServerConfig {
     std::uint32_t default_lease_ttl_ms = 15000;
     double router_load_penalty_weight = 4.0;
     std::string state_file;               // Optional snapshot persistence path across restarts
+    // Optional HA peer replica endpoints (e.g. {"http://10.0.0.2:9200"}) for master-to-master
+    // background anti-entropy delta/snapshot convergence after restarts or network partitions.
+    std::vector<std::string> peer_endpoints;
+    std::uint32_t peer_sync_interval_ms = 500;  // 0 = manual SyncFromPeersOnce() only
 };
 
 // 64-shard concurrent HTTP distributed coordinator server
-// (manages node heartbeats/leases, sharded block directory, batch registration, and routing).
+// (manages node heartbeats/leases, sharded block directory, batch registration,
+// anti-entropy peer replication, and cache-aware routing).
 class ClusterDirectoryServer {
 public:
     static StatusOr<std::unique_ptr<ClusterDirectoryServer>> Start(
@@ -278,6 +283,8 @@ public:
 
     std::string Endpoint() const;  // e.g. "http://127.0.0.1:9200"
     std::uint16_t Port() const noexcept;
+    std::uint64_t MutationSeq() const noexcept;
+    Status SyncFromPeersOnce();
     void Stop();
 
 private:

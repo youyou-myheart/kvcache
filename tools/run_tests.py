@@ -191,6 +191,7 @@ def main() -> int:
                 (f"v4_mooncake_parity{suffix}", [str(build_dir / "kvcache_v4_test")], None, None),
                 (f"v5_sharded_1000node_scale{suffix}", [str(build_dir / "kvcache_v5_test")], None, None),
                 (f"prod_llm_scenarios{suffix}", [str(build_dir / "kvcache_prod_scenarios_test")], None, None),
+                (f"v6_mainstream_gaps{suffix}", [str(build_dir / "kvcache_v6_test")], None, None),
             ])
 
         # Python & Go CGO load libkvcache_c dynamically without preloaded sanitizer runtimes.
