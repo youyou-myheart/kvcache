@@ -78,3 +78,9 @@ flowchart TD
 - **Singleflight 并发合并**：同进程内多请求并发拉取同一 Block 仅触发一次底层 I/O。
 - **热路径零阻塞写入与背压丢弃**：写入 L1 立即返回；后台有界队列异步刷盘与上传，队列满自动丢弃并记指标。
 - **熔断器与 CRC32C**：后端连续异常自动触发熔断旁路，读取校验失败自动清脏并退化为 Cache Miss。
+
+---
+
+## 6. 性能基线与验收报告
+
+完整实测吞吐、P50/P99 尾延迟、16KiB～1MiB 多模型块尺寸性能矩阵、量化/异步流水线 A/B 加速比与四层准入验收结果见 [docs/performance_benchmark.md](performance_benchmark.md)。

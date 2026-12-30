@@ -71,7 +71,8 @@ kvcache/
 ├── CMakeLists.txt           # 标准 CMake 构建（支持开启 FStore/S3/io_uring/CUDA）
 ├── Makefile                 # 零依赖快速构建与测试入口（macOS / Linux）
 ├── docs/
-│   └── architecture.md      # 详细系统架构设计文档
+│   ├── architecture.md          # 详细系统架构设计文档
+│   └── performance_benchmark.md # 全链路性能基线、多模型矩阵与四层验收报告
 ├── include/kvcache/         # 公开 C++20 头文件与 C ABI 头文件 (kvcache_c.h)
 ├── src/
 │   ├── common/              # Status, Hash, CRC32C, CircuitBreaker, Metrics
@@ -138,6 +139,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
 cmake --build build -j
 ```
 
-## 设计文档
+## 设计与性能文档
 
-完整设计方案见 [docs/architecture.md](docs/architecture.md)。
+- 系统架构设计方案：[docs/architecture.md](docs/architecture.md)
+- 性能测试基线与四层准入报告：[docs/performance_benchmark.md](docs/performance_benchmark.md)
