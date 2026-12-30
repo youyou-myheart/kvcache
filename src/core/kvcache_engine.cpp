@@ -542,6 +542,7 @@ struct KVCacheEngine::Impl {
                 (void)l2->Remove(key);
             } else if (r.status().code() == StatusCode::kCorrupted) {
                 crc_mismatches.fetch_add(1, std::memory_order_relaxed);
+                (void)l2->Remove(key);
             }
         }
 
@@ -905,6 +906,7 @@ std::vector<GetResult> KVCacheEngine::BatchGet(
                 (void)impl_->l2->Remove(keys[orig_idx]);
             } else if (r.status().code() == StatusCode::kCorrupted) {
                 impl_->crc_mismatches.fetch_add(1, std::memory_order_relaxed);
+                (void)impl_->l2->Remove(keys[orig_idx]);
             }
             next_unresolved.push_back(orig_idx);
         }

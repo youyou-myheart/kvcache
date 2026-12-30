@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -112,5 +114,56 @@ func TestGoPdDisaggregationDirectPushOverRdmaTransport(t *testing.T) {
 	}
 	if !bytes.Equal(got, kvBytes) {
 		t.Fatalf("pushed KV payload mismatch")
+	}
+}
+
+func TestGoConcurrentMultiGoroutineReadWriteAndStats(t *testing.T) {
+	tmpDir := t.TempDir()
+	nvmeDir := filepath.Join(tmpDir, "nvme_concurrent")
+	cli, err := Open("memory=32MiB;disks=" + nvmeDir + ";disk_quota=16MiB;compression=lz")
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer cli.Close()
+
+	const workers = 8
+	const opsPerWorker = 40
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*opsPerWorker)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(wid int) {
+			defer wg.Done()
+			for i := 0; i < opsPerWorker; i++ {
+				k := "go:conc:" + strconv.Itoa(wid) + ":" + strconv.Itoa(i)
+				val := bytes.Repeat([]byte("G"+strconv.Itoa((wid+i)%10)), 1024)
+				if err := cli.Put(k, val); err != nil {
+					errCh <- err
+					return
+				}
+				got, _, err := cli.Get(k, 8192)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if !bytes.Equal(got, val) {
+					errCh <- errors.New("concurrent payload mismatch for " + k)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatalf("concurrent goroutine failure: %v", e)
+	}
+	if err := cli.Flush(5000); err != nil {
+		t.Fatalf("Flush failed: %v", err)
+	}
+	st := cli.Stats()
+	if st.L1Hits < uint64(workers*opsPerWorker) || st.CrcMismatches != 0 {
+		t.Fatalf("unexpected concurrent stats: %+v", st)
 	}
 }

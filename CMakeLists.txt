@@ -130,6 +130,10 @@ if(KVCACHE_BUILD_TESTS)
     add_executable(kvcache_fuzz_stress_test tests/kvcache_regression_fuzz_stress_test.cpp)
     target_link_libraries(kvcache_fuzz_stress_test PRIVATE kvcache kvcache_c)
     add_test(NAME kvcache_regression_fuzz_stress_test COMMAND kvcache_fuzz_stress_test)
+
+    add_executable(kvcache_prod_scenarios_test tests/kvcache_production_scenarios_test.cpp)
+    target_link_libraries(kvcache_prod_scenarios_test PRIVATE kvcache kvcache_c)
+    add_test(NAME kvcache_production_scenarios_test COMMAND kvcache_prod_scenarios_test)
 endif()
 
 if(KVCACHE_BUILD_BENCHMARKS)

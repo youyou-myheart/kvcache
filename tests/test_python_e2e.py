@@ -358,6 +358,34 @@ class TestKVCachePythonE2E(unittest.TestCase):
                 proc.terminate()
                 proc.wait(timeout=5)
 
+    def test_multi_turn_agent_prefix_reuse_and_boundary_guards(self):
+        """Verifies multi-turn incremental prefix growth (16 -> 32 -> 48 tokens) and boundary guards."""
+        lib_path = resolve_lib_path()
+        with open_client("memory=16MiB;compression=lz", lib_path=lib_path) as cli:
+            vllm = VllmKVCacheConnector(cli, "agent-ns", "qwen2.5-72b", "bf16-tp4", block_size=8)
+
+            # Turn 1: 16 tokens (2 blocks)
+            turn1 = list(range(100, 116))
+            p1 = [b"turn1_blk0_" * 64, b"turn1_blk1_" * 64]
+            self.assertEqual(vllm.save_kv_layer(turn1, p1), 2)
+
+            # Turn 2 appends 16 tokens -> 32 tokens total; 16 tokens must match Turn 1!
+            turn2 = turn1 + list(range(200, 216))
+            self.assertEqual(vllm.get_num_new_matched_tokens(turn2, num_computed_tokens=0), 16)
+            self.assertEqual(vllm.get_num_new_matched_tokens(turn2, num_computed_tokens=8), 8)
+
+            p2 = p1 + [b"turn2_blk2_" * 64, b"turn2_blk3_" * 64]
+            self.assertEqual(vllm.save_kv_layer(turn2, p2), 4)
+
+            # Turn 3 diverges at block 2 (shares first 16 tokens, different tool output)
+            turn3_branch = turn1 + list(range(900, 916))
+            self.assertEqual(vllm.get_num_new_matched_tokens(turn3_branch), 16)
+
+            # Boundary guards: empty prefix & mismatched paged tensor lengths must raise cleanly
+            self.assertEqual(cli.match_prefix([]), 0)
+            with self.assertRaises(ValueError):
+                cli.save_paged_tensors([b"0" * 32], 0x1000, [0, 1], 1024)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

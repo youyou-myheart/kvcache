@@ -65,21 +65,22 @@ with open_client("memory=auto:20%;disks=/tmp/nvme0;remote=memory://256MiB") as c
 
 ```text
 kvcache/
-├── CMakeLists.txt           # 标准 CMake 构建（支持开启 FStore/FFS/S3/io_uring/CUDA）
+├── CMakeLists.txt           # 标准 CMake 构建（支持开启 FStore/S3/io_uring/CUDA）
 ├── Makefile                 # 零依赖快速构建与测试入口（macOS / Linux）
 ├── docs/
 │   └── architecture.md      # 详细系统架构设计文档
 ├── include/kvcache/         # 公开 C++20 头文件与 C ABI 头文件 (kvcache_c.h)
 ├── src/
 │   ├── common/              # Status, Hash, CRC32C, CircuitBreaker, Metrics
-│   ├── memory/              # AlignedSlabPool, L1 MemoryTier (64-shard S3-FIFO + Pin)
+│   ├── memory/              # AlignedSlabPool, L1 MemoryTier / ShmMemoryTier (64-shard S3-FIFO + Pin)
 │   ├── nvme/                # LogSegmentNvmeEngine, DirFileNvmeEngine
-│   ├── backend/             # Memory, FStoreBlob, FFS, ObjectStore(S3), Composite
+│   ├── backend/             # Memory, FStoreBlob, ObjectStore(S3), Composite
+│   ├── distributed/         # Sharded DirectoryServer, HttpClusterDirectory, RdmaTransport, P2pTransport
 │   ├── core/                # KVCacheEngine, Singleflight, AsyncFlusher, Prefetcher
 │   └── capi/                # libkvcache_c 稳定 C ABI 实现
-├── bindings/python/         # Python ctypes / PyTorch 零拷贝适配示例
-├── tests/                   # 单元测试、并发测试、故障注入与端到端测试
-└── benchmarks/              # 多级缓存吞吐与延迟压测工具 (kvcache_bench)
+├── bindings/                # Python (ctypes/pybind11/vLLM/SGLang) 与 Go CGO SDK 绑定
+├── tests/                   # 13 套单元测试、生产场景验收、差分混沌 Fuzz 与多语言 E2E 测试
+└── benchmarks/              # 全链路吞吐/尾延迟(P50/P99)/8T Zipf/多模型矩阵压测与 16-SLA 准入门禁
 ```
 
 ## 快速构建、测试与四层准入验收
@@ -87,8 +88,11 @@ kvcache/
 ### 1. 一键运行全套回归与四层准入验收（macOS / Linux）
 
 ```sh
-# 开发者日常 / pre-push 快速零警告回归（约 10s：增量 -Werror + 12 套并发 C++/Python/Go/差分混沌 Fuzz + 12-SLA 性能校验）
+# 开发者日常 / pre-push 快速零警告回归（约 9s：增量 -Werror + 13 套并发 C++/Python/Go/生产场景/差分混沌 Fuzz + 16-SLA 性能校验）
 python3 -B tools/run_regression.py --mode fast
+
+# 同时输出多模型块尺寸性能矩阵（16KiB MLA / 64KiB 8B GQA / 256KiB 70B TP4 / 1MiB SuperBlk）并固化本机性能基线
+python3 -B tools/run_regression.py --mode fast --bench-matrix --save-baseline
 
 # 可选：安装本地 Git pre-push 自动回归拦截钩子
 python3 -B tools/run_regression.py --install-git-hook
@@ -96,10 +100,10 @@ python3 -B tools/run_regression.py --install-git-hook
 # 防抖重复压测（支持 --repeat N 与 --jobs 并行执行）
 python3 -B tools/run_tests.py --suite fuzz --repeat 5 --werror
 
-# 12 项全特性性能准入与基线退化比对门禁（多轮中位数 SLA + 相对基线漂移拦截）
+# 16 项全特性性能准入与基线退化比对门禁（多轮中位数 SLA + 尾延迟 P99 + 8 线程 Zipf 争用 + 相对基线漂移拦截）
 python3 -B tools/run_tests.py --suite gate --gate-rounds 3
 
-# 一键四层准入验收编排（Release -Werror + Go CGO + 差分混沌 Fuzz + 12-SLA 门禁 + ASan/UBSan + TSan）
+# 一键四层准入验收编排（Release -Werror 13 套 + 16-SLA 门禁 + 多模型块大小矩阵 + ASan/UBSan + TSan）
 python3 -B tools/run_acceptance.py --output /tmp/kvcache-acceptance-run1
 ```
 
@@ -108,14 +112,14 @@ python3 -B tools/run_acceptance.py --output /tmp/kvcache-acceptance-run1
 ```sh
 make test
 make bench
+./build/kvcache_bench --matrix
 ```
 
-### 使用 CMake（Linux / 集成 FStore / FFS）
+### 使用 CMake（Linux / 集成 FStore）
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DKVCACHE_ENABLE_FSTORE=OFF \
-  -DKVCACHE_ENABLE_FFS=OFF \
   -DKVCACHE_ENABLE_S3=OFF
 cmake --build build -j
 ctest --test-dir build --output-on-failure

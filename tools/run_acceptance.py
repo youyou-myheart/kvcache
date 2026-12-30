@@ -94,6 +94,11 @@ def main() -> int:
             ],
             logs_dir,
         ))
+        stages.append(run_stage(
+            "perf-blocksize-matrix",
+            [str(rel_build / "kvcache_bench"), "--matrix"],
+            logs_dir,
+        ))
 
     if args.sanitizers and args.sanitizers != "none":
         for san in [s.strip() for s in args.sanitizers.split(",") if s.strip()]:
@@ -166,6 +171,17 @@ def main() -> int:
                 f"| `{c['metric']}` | `{c['median']}` | `{cmp_str} {c['threshold']}` | "
                 f"`{drift}` | {'PASS' if c['passed'] else 'FAIL'} |"
             )
+
+    matrix_log = logs_dir / "perf-blocksize-matrix.log"
+    if matrix_log.exists():
+        matrix_md = matrix_log.read_text().strip()
+        if matrix_md.startswith("|"):
+            lines.extend([
+                "",
+                "## 4. Multi-Model KV Block-Size Matrix Sweep (16KiB MLA -> 1MiB SuperBlock)",
+                "",
+                matrix_md,
+            ])
 
     (out / "REPORT.md").write_text("\n".join(lines) + "\n")
 

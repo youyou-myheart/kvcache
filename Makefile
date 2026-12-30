@@ -59,11 +59,12 @@ V3_BIN := $(BUILD_DIR)/kvcache_v3_test
 V4_BIN := $(BUILD_DIR)/kvcache_v4_test
 V5_BIN := $(BUILD_DIR)/kvcache_v5_test
 FUZZ_BIN := $(BUILD_DIR)/kvcache_fuzz_stress_test
+PROD_BIN := $(BUILD_DIR)/kvcache_prod_scenarios_test
 BENCH_BIN := $(BUILD_DIR)/kvcache_bench
 
 .PHONY: all test bench clean
 
-all: $(LIB_STATIC) $(LIB_CAPI) $(MASTER_BIN) $(CLI_BIN) $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3_BIN) $(V4_BIN) $(V5_BIN) $(FUZZ_BIN) $(BENCH_BIN)
+all: $(LIB_STATIC) $(LIB_CAPI) $(MASTER_BIN) $(CLI_BIN) $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3_BIN) $(V4_BIN) $(V5_BIN) $(FUZZ_BIN) $(PROD_BIN) $(BENCH_BIN)
 
 $(BUILD_DIR)/obj/%.o: src/%.cpp
 	@mkdir -p $(dir $@)
@@ -124,11 +125,15 @@ $(FUZZ_BIN): tests/kvcache_regression_fuzz_stress_test.cpp $(LIB_STATIC) $(CAPI_
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_regression_fuzz_stress_test.cpp $(CAPI_OBJS) $(LIB_STATIC) $(LDFLAGS) $(DL_LIBS)
 
+$(PROD_BIN): tests/kvcache_production_scenarios_test.cpp $(LIB_STATIC) $(CAPI_OBJS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -o $@ tests/kvcache_production_scenarios_test.cpp $(CAPI_OBJS) $(LIB_STATIC) $(LDFLAGS) $(DL_LIBS)
+
 $(BENCH_BIN): benchmarks/kvcache_bench.cpp $(LIB_STATIC)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ benchmarks/kvcache_bench.cpp $(LIB_STATIC) $(LDFLAGS) $(DL_LIBS)
 
-test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3_BIN) $(V4_BIN) $(V5_BIN) $(FUZZ_BIN)
+test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3_BIN) $(V4_BIN) $(V5_BIN) $(FUZZ_BIN) $(PROD_BIN)
 	./$(TEST_BIN)
 	./$(FAULT_BIN)
 	./$(E2E_BIN)
@@ -139,6 +144,7 @@ test: $(TEST_BIN) $(FAULT_BIN) $(E2E_BIN) $(V2_BIN) $(DIST_BIN) $(GAPS_BIN) $(V3
 	./$(V4_BIN)
 	./$(V5_BIN)
 	./$(FUZZ_BIN)
+	./$(PROD_BIN)
 
 bench: $(BENCH_BIN)
 	./$(BENCH_BIN)

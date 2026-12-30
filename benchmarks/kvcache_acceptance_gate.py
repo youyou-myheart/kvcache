@@ -15,21 +15,26 @@ import subprocess
 import sys
 from pathlib import Path
 
-# 12 Cross-Platform Admission SLA Thresholds covering L1/SHM/L2/L3, P2P, RDMA P/D Push,
-# Contiguous PrefixSegment Fetch, Tensor data_ptr() Paged Gather/Scatter, Sharded Dir QPS & Codec.
+# 16 Cross-Platform Admission SLA Thresholds covering Throughput, P99 Tail Latency,
+# 8-Thread Zipfian Contention, L3 Coalesced BatchGet, RDMA P/D Push, PrefixSegment,
+# Tensor data_ptr() Paged Gather/Scatter, Sharded Directory Reg/Lookup QPS & Codec.
 THRESHOLDS = {
-    "l1_put_mib_s": ("min", 1000.0),            # >= 1,000 MiB/s async L1 hot-path put
-    "l1_get_us": ("max", 5.0),                  # <= 5.0 us/block L1 zero-copy get
-    "l2_get_mib_s": ("min", 100.0),             # >= 100 MiB/s L2 2-disk striped NVMe get
-    "l3_get_mib_s": ("min", 100.0),             # >= 100 MiB/s L3 FStoreBlob get
-    "shm_get_mib_s": ("min", 500.0),            # >= 500 MiB/s same-host SHM L1 get
-    "p2p_get_mib_s": ("min", 200.0),            # >= 200 MiB/s cross-node TCP P2P L1-to-L1 fetch
-    "rdma_pd_push_mib_s": ("min", 200.0),       # >= 200 MiB/s RDMA P/D disaggregation batch push
-    "prefix_segment_get_mib_s": ("min", 250.0), # >= 250 MiB/s 32-block PrefixSegment 1-DMA fetch
-    "paged_tensor_mib_s": ("min", 500.0),       # >= 500 MiB/s Tensor data_ptr() paged gather+scatter
-    "dir_batch_reg_klocs_s": ("min", 20.0),     # >= 20,000 blocks/s sharded directory batch reg
-    "codec_int8_mib_s": ("min", 80.0),          # >= 80 MiB/s INT8 quant encode+decode round-trip
-    "codec_int8_ratio": ("min", 3.0),           # >= 3.0x INT8 quantization compression ratio
+    "l1_put_mib_s": ("min", 1000.0),                   # >= 1,000 MiB/s async L1 hot-path put
+    "l1_get_us": ("max", 5.0),                         # <= 5.0 us/block L1 zero-copy mean get
+    "l1_get_p99_us": ("max", 25.0),                    # <= 25.0 us/block L1 zero-copy P99 tail latency
+    "mt8_mixed_mib_s": ("min", 2000.0),                # >= 2,000 MiB/s 8-thread Zipf 80/20 L1 throughput
+    "l2_get_mib_s": ("min", 100.0),                    # >= 100 MiB/s L2 2-disk striped NVMe get
+    "l3_get_mib_s": ("min", 100.0),                    # >= 100 MiB/s L3 FStoreBlob single get
+    "l3_coalesced_batch_get_mib_s": ("min", 150.0),    # >= 150 MiB/s L3 32-block coalesced BatchGet
+    "shm_get_mib_s": ("min", 500.0),                   # >= 500 MiB/s same-host SHM L1 get
+    "p2p_get_mib_s": ("min", 200.0),                   # >= 200 MiB/s cross-node TCP P2P L1-to-L1 fetch
+    "rdma_pd_push_mib_s": ("min", 200.0),              # >= 200 MiB/s RDMA P/D disaggregation batch push
+    "prefix_segment_get_mib_s": ("min", 250.0),        # >= 250 MiB/s 32-block PrefixSegment 1-DMA fetch
+    "paged_tensor_mib_s": ("min", 500.0),              # >= 500 MiB/s Tensor data_ptr() paged gather+scatter
+    "dir_batch_reg_klocs_s": ("min", 20.0),            # >= 20,000 blocks/s sharded directory batch reg
+    "dir_sharded_lookup_klocs_s": ("min", 25.0),       # >= 25,000 blocks/s sharded directory batch lookup
+    "codec_int8_mib_s": ("min", 80.0),                 # >= 80 MiB/s INT8 quant encode+decode round-trip
+    "codec_int8_ratio": ("min", 3.0),                  # >= 3.0x INT8 quantization compression ratio
 }
 
 
@@ -68,11 +73,15 @@ def main() -> int:
     (args.output_dir / "raw.json").write_text(json.dumps(raw_results, indent=2))
 
     metric_keys = (
-        "l1_put_mib_s", "l1_put_us", "flush_mib_s", "l1_get_mib_s", "l1_get_us",
-        "l2_get_mib_s", "l2_get_us", "l3_get_mib_s", "l3_get_us",
-        "shm_get_mib_s", "shm_get_us", "p2p_get_mib_s", "p2p_get_us",
+        "l1_put_mib_s", "l1_put_us", "l1_put_p50_us", "l1_put_p99_us",
+        "flush_mib_s", "l1_get_mib_s", "l1_get_us", "l1_get_p50_us", "l1_get_p99_us",
+        "mt8_mixed_mib_s", "mt8_mixed_qps", "mt8_mixed_p99_us",
+        "l2_get_mib_s", "l2_get_us", "l2_get_p50_us", "l2_get_p99_us",
+        "l3_get_mib_s", "l3_get_us", "l3_get_p99_us", "l3_coalesced_batch_get_mib_s",
+        "shm_get_mib_s", "shm_get_us",
+        "p2p_get_mib_s", "p2p_get_us", "p2p_get_p99_us",
         "rdma_pd_push_mib_s", "prefix_segment_get_mib_s",
-        "paged_tensor_mib_s", "dir_batch_reg_klocs_s",
+        "paged_tensor_mib_s", "dir_batch_reg_klocs_s", "dir_sharded_lookup_klocs_s",
         "codec_int8_mib_s", "codec_int8_ratio",
     )
     medians = {k: round(statistics.median(item[k] for item in raw_results), 3) for k in metric_keys}

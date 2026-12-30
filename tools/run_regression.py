@@ -43,6 +43,10 @@ def main() -> int:
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--bench-matrix", action="store_true",
+                        help="Also run multi-model KV block-size performance matrix sweep")
+    parser.add_argument("--save-baseline", action="store_true",
+                        help="Save calibrated host performance baseline to build/perf_baseline.json")
     parser.add_argument("--install-git-hook", action="store_true")
     args = parser.parse_args()
 
@@ -64,17 +68,36 @@ def main() -> int:
             ],
             check=True,
         )
-        subprocess.run(
-            [
+        host_baseline = build_dir / "perf_baseline.json"
+        if args.save_baseline:
+            subprocess.run(
+                [
+                    sys.executable, "-B",
+                    str(root / "benchmarks" / "kvcache_acceptance_gate.py"),
+                    "--bench-bin", str(build_dir / "kvcache_bench"),
+                    "--rounds", "3",
+                    "--output-dir", str(build_dir / "test-results" / "gate"),
+                    "--save-baseline", str(host_baseline),
+                ],
+                check=True,
+            )
+        else:
+            gate_cmd = [
                 sys.executable, "-B", runner,
                 "--build-dir", str(build_dir),
                 "--skip-build",
                 "--suite", "gate",
                 "--gate-rounds", "1",
-            ],
-            check=True,
-        )
-        print("\n[PASS] Fast regression (12 suites + Go CGO + 12-SLA perf gate + -Werror) clean!")
+            ]
+            if host_baseline.exists():
+                gate_cmd.extend(["--baseline", str(host_baseline)])
+            subprocess.run(gate_cmd, check=True)
+
+        if args.bench_matrix:
+            print("\n=== Multi-Model Block-Size Performance Matrix ===")
+            subprocess.run([str(build_dir / "kvcache_bench"), "--matrix"], check=True)
+
+        print("\n[PASS] Fast regression (13 suites + Go CGO + 16-SLA perf gate + -Werror) clean!")
         return 0
 
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
