@@ -15,8 +15,8 @@
   - `ObjectStoreBackend`：内置零依赖 HTTP/1.1 + AWS SigV4 客户端，支持 Direct Object 与 Packed Coalesced Range Read（HTTP 206），无缝对接 `fos-gateway` / AWS S3 / MinIO。
   - `CompositeBackend`：支持 L3 内多后端分级编排（如 L3a FStore Blob 热共享池 + L3b S3/fos 冷归档池 + 回源晋升）。
 - **分布式协同、算法感知压缩与推理引擎生态**：
-  - **千节点级一致性哈希多分片控制面 + 主备增量反熵自同步 + 前缀段 32x~128x 元数据压缩**：
-  - 协调服务 `kvcache_master`（64 分片 `std::shared_mutex` + 紧凑 32-bit 节点槽位驻留 `CompactReplicaLoc` + `--peers` 副本间 `/v1/sync/pull` Delta Journal 增量反熵/全量快照自收敛）+ `HttpClusterDirectory`（128 虚拟节点一致性哈希环，支持 `http://s0a,http://s0b|http://s1a,http://s1b|...` 多分片 × 每分片多主备 HA 拓扑）：支持单 RPC 批量块注册、Merkle 连续前缀段聚合注册（`PutPrefixSegment / GetPrefixSegment`）及全局 Cache-Aware 路由。
+  - **千节点级一致性哈希多分片控制面 + FStore KV/FHA 强一致选主防脑裂 + 前缀段 32x~128x 元数据压缩**：
+  - 协调服务 `kvcache_master`（64 分片 `std::shared_mutex` + 紧凑 32-bit 节点槽位驻留 `CompactReplicaLoc` + 插件化 `IMasterCoordinator` 支持 **`fstore-kv://` (`FMeta Lease + CAS`) 与 `fstore-fha://` (`5-Voter FHA Metaspace Express Lane`) 强一致选主、纳秒级本地租约时间窗 Fencing、`HTTP 307` 重定向与备节点自动增量反熵追平**）+ `HttpClusterDirectory`（支持客户端免配 IP 直连 `master=fstore-kv://...` / `fstore-fha://...` 自动发现全部分片主节点与在线扩分片 `config_epoch` 热加载）：支持单 RPC 批量块注册、Merkle 连续前缀段聚合注册（`PutPrefixSegment / GetPrefixSegment`）及全局 Cache-Aware 路由。
   - **RDMA Verbs (`libibverbs`) & 多流 TCP 数据面**：`AlignedSlabPool` 物理页级 MR 预注册缓存（零热路径 `ibv_reg_mr` 开销），Linux 下自动动态探测 `libibverbs.so.1` 网卡并支持单边 `RDMA READ / WRITE`（无硬件 RDMA 时无缝回退至 MR 边界校验 Soft-RDMA 或 4 流并行 TCP `KVP4`）。
   - **P/D 分离（Prefill-Decode Disaggregation）直推与零分配逐层流式传输**：支持 Prefill 向 Decode 节点直接批量推送（`PushToPeer / BatchPushToPeer`），以及 Decode 预注册目标显存/内存窗口（`PrepareReceiveTarget` → `WriteToPeerTargetAsync`）实现计算与单边跨机写入重叠。
   - **PyTorch `Tensor.data_ptr()` 原生分页零拷贝、逐层异步预取与新一代量化/混合架构**：

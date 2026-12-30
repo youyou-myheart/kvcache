@@ -452,6 +452,101 @@ class TestKVCachePythonE2E(unittest.TestCase):
                 for a, b in zip(orig_vals, list(restored_k)):
                     self.assertAlmostEqual(a, b, places=2)
 
+    def test_fstore_fha_master_daemon_election_and_kill9_failover(self):
+        """Verifies 2-process `kvcache_master --coordinator=fstore-fha://...` election & SIGKILL failover."""
+        lib_path = resolve_lib_path()
+        master_bin = (lib_path.parent if lib_path else (ROOT / "build")) / "kvcache_master"
+        with tempfile.TemporaryDirectory(prefix="kvcache_fha_e2e_") as tmp:
+            coord_uri = f"fstore-fha://{tmp}/fha_coord"
+            ports = []
+            for _ in range(2):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.bind(("127.0.0.1", 0))
+                    ports.append(s.getsockname()[1])
+
+            procs = []
+            try:
+                for idx, p in enumerate(ports):
+                    procs.append(
+                        subprocess.Popen(
+                            [
+                                str(master_bin),
+                                f"--listen=127.0.0.1:{p}",
+                                f"--master-id=fha-daemon-{idx}",
+                                f"--coordinator={coord_uri}",
+                                "--leader-ttl-ms=400",
+                                "--lease-ttl-ms=20000",
+                            ],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                        )
+                    )
+
+                def fetch_role(port: int):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/role", timeout=1) as r:
+                        kv = {}
+                        for ln in r.read().decode("utf-8").splitlines():
+                            if "=" in ln:
+                                k, v = ln.split("=", 1)
+                                kv[k] = v
+                        return kv
+
+                roles = {}
+                for _ in range(40):
+                    try:
+                        roles = {idx: fetch_role(p) for idx, p in enumerate(ports)}
+                        if sum(1 for r in roles.values() if r.get("role") == "leader") == 1:
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.05)
+
+                leaders = [idx for idx, r in roles.items() if r.get("role") == "leader"]
+                followers = [idx for idx, r in roles.items() if r.get("role") == "follower"]
+                self.assertEqual(len(leaders), 1)
+                self.assertEqual(len(followers), 1)
+                leader_idx, follower_idx = leaders[0], followers[0]
+                initial_term = int(roles[leader_idx]["term"])
+
+                # Clients discover elected leader purely via `fstore-fha://...` URI!
+                with open_client(
+                    f"memory=8MiB;node_id=py-fha-p;transport=rdma;master={coord_uri}",
+                    lib_path=lib_path,
+                ) as prefill, open_client(
+                    f"memory=8MiB;node_id=py-fha-d;transport=rdma;master={coord_uri}",
+                    lib_path=lib_path,
+                ) as decode:
+                    k = prefill.compute_prefix_key("fha-ns", "deepseek-r1", "bf16", [7, 8, 9, 10])
+                    payload = b"fha_consensus_protected_kv_block" * 64
+                    prefill.put(k, payload)
+
+                    # Wait briefly so standby daemon pulls delta from leader before SIGKILL
+                    time.sleep(0.25)
+
+                    # Hard SIGKILL active leader daemon!
+                    procs[leader_idx].kill()
+                    procs[leader_idx].wait(timeout=5)
+
+                    # Wait for surviving follower daemon to win new FHA term (> initial_term)
+                    promoted = False
+                    for _ in range(40):
+                        r_surv = fetch_role(ports[follower_idx])
+                        if r_surv.get("role") == "leader" and int(r_surv["term"]) > initial_term:
+                            promoted = True
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(promoted)
+
+                    # Decode client transparently discovers promoted leader & fetches block via RDMA/P2P!
+                    got, tier = decode.get(k)
+                    self.assertEqual(tier, 4)
+                    self.assertEqual(got, payload)
+            finally:
+                for proc in procs:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

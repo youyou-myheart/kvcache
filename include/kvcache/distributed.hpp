@@ -256,6 +256,61 @@ public:
     }
 };
 
+// Authoritative per-shard leader lease & monotonic fencing token backed by FStore KV or FHA.
+struct ShardLeaderLease {
+    std::uint32_t shard_id = 0;
+    std::uint64_t config_epoch = 1;       // Cluster shard-map epoch
+    std::uint64_t term = 0;               // Strictly monotonic fencing term per shard election
+    std::string leader_id;                // Winning master instance ID
+    std::string leader_endpoint;          // Winning master HTTP URL ("http://host:port")
+    std::uint64_t lease_deadline_ns = 0;  // Local steady_clock deadline for lock-free hot-path fencing
+    bool is_leader = false;
+};
+
+// Strongly-consistent cluster-wide master shard map stored in FStore KV / FHA directory.
+struct ClusterShardTopology {
+    std::uint64_t config_epoch = 1;
+    std::uint32_t num_shards = 1;
+    // Active leader HTTP endpoint for each shard `[0 .. num_shards - 1]` (empty if shard electing).
+    std::vector<std::string> shard_leaders;
+};
+
+// Pluggable consensus coordinator for kvcache_master leader election, split-brain lease fencing,
+// and dynamic multi-shard topology discovery (supports FStore FMeta KV & FStore 5-Voter FHA).
+class IMasterCoordinator {
+public:
+    virtual ~IMasterCoordinator() = default;
+
+    virtual std::string ModeName() const = 0;
+
+    // Campaigns for leadership of `shard_id` or renews an active leader lease.
+    // Also registers `(shard_id -> candidate_endpoint)` in the cluster topology when elected.
+    virtual StatusOr<ShardLeaderLease> CampaignOrRenew(
+        std::uint32_t shard_id,
+        std::uint32_t total_shards,
+        const std::string& candidate_id,
+        const std::string& candidate_endpoint,
+        std::uint32_t lease_ttl_ms) = 0;
+
+    // Voluntarily revokes leadership of `shard_id` if currently held by `candidate_id`.
+    virtual Status StepDown(std::uint32_t shard_id, const std::string& candidate_id) = 0;
+
+    // Reads the current authoritative cluster shard topology `(config_epoch, shard_leaders)`.
+    virtual StatusOr<ClusterShardTopology> FetchTopology() = 0;
+
+    // Atomically advances `config_epoch` and updates `num_shards` for online master shard scaling.
+    virtual Status PublishShardCount(std::uint32_t new_num_shards) = 0;
+};
+
+// Creates an FStore-backed MasterCoordinator from URI:
+//   - "fstore-kv://host:port/pool"                              (Native FStore FMeta KV Lease + CAS)
+//   - "fstore-kv:///local/coord/dir"                            (Multi-process atomic FStore-KV local store)
+//   - "fstore-fha://host:port/group?voters=h1:p,h2:p,h3:p,h4:p,h5:p[&bootstrap=1]"
+//                                                               (Dynamic libfstore_c.so 5-Voter FHA Express Lane)
+//   - "fstore-fha:///local/coord/dir"                           (Multi-process 5-voter FHA read-window store)
+StatusOr<std::shared_ptr<IMasterCoordinator>> CreateMasterCoordinator(
+    const std::string& coordinator_uri);
+
 struct DirectoryServerConfig {
     std::string bind_host = "127.0.0.1";
     std::uint16_t bind_port = 0;          // 0 = ephemeral OS-assigned port
@@ -266,11 +321,19 @@ struct DirectoryServerConfig {
     // background anti-entropy delta/snapshot convergence after restarts or network partitions.
     std::vector<std::string> peer_endpoints;
     std::uint32_t peer_sync_interval_ms = 500;  // 0 = manual SyncFromPeersOnce() only
+
+    // Optional FStore KV / FHA Leader Election & Shard Topology Discovery:
+    std::string master_id;                      // Auto-generated if empty
+    std::uint32_t shard_id = 0;                 // Shard index `[0 .. total_shards - 1]`
+    std::uint32_t total_shards = 1;             // Initial shard count published to coordinator
+    std::string coordinator_uri;                // e.g. "fstore-kv://..." or "fstore-fha://..."
+    std::uint32_t leader_lease_ttl_ms = 3000;   // Consensus leader lease window TTL
+    std::shared_ptr<IMasterCoordinator> coordinator; // Optional pre-built coordinator instance
 };
 
 // 64-shard concurrent HTTP distributed coordinator server
 // (manages node heartbeats/leases, sharded block directory, batch registration,
-// anti-entropy peer replication, and cache-aware routing).
+// FStore KV/FHA leader election & fencing, anti-entropy peer replication, and routing).
 class ClusterDirectoryServer {
 public:
     static StatusOr<std::unique_ptr<ClusterDirectoryServer>> Start(
@@ -284,6 +347,13 @@ public:
     std::string Endpoint() const;  // e.g. "http://127.0.0.1:9200"
     std::uint16_t Port() const noexcept;
     std::uint64_t MutationSeq() const noexcept;
+    bool IsLeader() const noexcept;
+    std::uint64_t CurrentTerm() const noexcept;
+    std::uint64_t ConfigEpoch() const noexcept;
+    std::string CurrentLeaderEndpoint() const;
+    Status StepDown();
+    Status TickCoordinatorOnce();
+    void SetCoordinatorPaused(bool paused) noexcept;
     Status SyncFromPeersOnce();
     void Stop();
 

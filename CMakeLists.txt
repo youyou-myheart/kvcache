@@ -34,6 +34,7 @@ set(KVCACHE_SOURCES
     src/backend/s3_backend.cpp
     src/backend/composite_backend.cpp
     src/distributed/cluster_directory.cpp
+    src/distributed/master_coordinator.cpp
     src/distributed/directory_server.cpp
     src/distributed/http_cluster_directory.cpp
     src/distributed/p2p_transport.cpp

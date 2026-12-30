@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <future>
 #include <memory>
@@ -19,6 +20,13 @@
 namespace kvcache {
 namespace {
 
+std::uint64_t SteadyMs() noexcept {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
 struct ParsedMaster {
     std::string host;
     std::uint16_t port = 9200;
@@ -27,8 +35,12 @@ struct ParsedMaster {
 
 bool ParseSingleEndpoint(const std::string& ep, ParsedMaster* out) {
     std::string rest = ep;
-    while (!rest.empty() && rest.front() == ' ') rest.erase(rest.begin());
-    while (!rest.empty() && rest.back() == ' ') rest.pop_back();
+    while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\r' || rest.front() == '\n')) {
+        rest.erase(rest.begin());
+    }
+    while (!rest.empty() && (rest.back() == ' ' || rest.back() == '\r' || rest.back() == '\n')) {
+        rest.pop_back();
+    }
     if (rest.rfind("http://", 0) == 0) rest = rest.substr(7);
     else if (rest.rfind("https://", 0) == 0) rest = rest.substr(8);
     auto slash = rest.find('/');
@@ -47,10 +59,6 @@ bool ParseSingleEndpoint(const std::string& ep, ParsedMaster* out) {
     return !out->host.empty();
 }
 
-// Topology format:
-//   - Single shard HA replicas: "http://m1:9200,http://m2:9200"
-//   - K consistent-hash shards (each with optional HA replicas):
-//     "http://s0a:9200,http://s0b:9200|http://s1a:9201,http://s1b:9201|http://s2a:9202"
 std::vector<std::vector<ParsedMaster>> ParseShardedTopology(const std::string& spec) {
     std::vector<std::vector<ParsedMaster>> shards;
     std::istringstream shard_ss(spec);
@@ -92,8 +100,30 @@ bool SendAll(int fd, const void* data, std::size_t len) {
 
 struct HttpReply {
     int status_code = 0;
+    std::uint64_t remote_epoch = 0;
+    std::string redirect_location;
     std::string body;
 };
+
+std::string ExtractHttpHeader(const std::string& hdrs, const std::string& lower_name) {
+    std::istringstream iss(hdrs);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string key = line.substr(0, colon);
+        for (char& c : key) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (key == lower_name) {
+            std::string val = line.substr(colon + 1);
+            while (!val.empty() && val.front() == ' ') val.erase(val.begin());
+            return val;
+        }
+    }
+    return {};
+}
 
 std::vector<RemoteBlockLocation> ParseLocationLine(const std::string& line) {
     std::vector<RemoteBlockLocation> locs;
@@ -119,21 +149,19 @@ std::vector<RemoteBlockLocation> ParseLocationLine(const std::string& line) {
     return locs;
 }
 
-// 128-Virtual-Node Consistent-Hash Sharded + Multi-Replica HA Failover HTTP Directory Client.
+// 128-Virtual-Node Consistent-Hash Sharded + Multi-Replica HA Failover +
+// FStore KV/FHA Dynamic Topology Discovery & HTTP 307 Leader-Redirect Directory Client.
 class HttpClusterDirectory final : public IClusterDirectory {
 public:
     static constexpr std::size_t kVirtualNodesPerShard = 128;
 
     HttpClusterDirectory(std::vector<std::vector<ParsedMaster>> shard_topologies,
-                         std::uint32_t timeout_ms)
-        : timeout_ms_(timeout_ms) {
-        shards_.reserve(shard_topologies.size());
-        for (auto& reps : shard_topologies) {
-            auto sg = std::make_unique<ShardGroup>();
-            sg->replicas = std::move(reps);
-            shards_.push_back(std::move(sg));
-        }
-        BuildConsistentHashRing();
+                         std::uint32_t timeout_ms,
+                         std::shared_ptr<IMasterCoordinator> coordinator = nullptr,
+                         std::uint64_t initial_epoch = 1)
+        : timeout_ms_(timeout_ms), coordinator_(std::move(coordinator)) {
+        InstallTopologyLocked(std::move(shard_topologies), initial_epoch);
+        last_refresh_ms_.store(SteadyMs(), std::memory_order_relaxed);
     }
 
     ~HttpClusterDirectory() override {
@@ -144,12 +172,19 @@ public:
         conn_pool_.clear();
     }
 
-    std::size_t NumShards() const noexcept override { return shards_.size(); }
+    std::size_t NumShards() const noexcept override {
+        if (coordinator_) {
+            const_cast<HttpClusterDirectory*>(this)->MaybeRefreshFromCoordinator(/*force=*/false);
+        }
+        std::lock_guard<std::mutex> lk(topo_mu_);
+        return current_topo_ ? current_topo_->shards.size() : 1;
+    }
 
     Status RegisterBlock(const BlockKey& key,
                          const RemoteBlockLocation& loc,
                          std::uint32_t lease_ttl_ms) override {
-        const std::size_t s = ShardForKey(key);
+        auto topo = GetTopology();
+        const std::size_t s = topo->ShardForKey(key);
         std::ostringstream body;
         body << "key=" << key.ToHex() << "\n"
              << "node_id=" << loc.node_id << "\n"
@@ -159,11 +194,9 @@ public:
              << "rkey=" << loc.rkey << "\n"
              << "byte_length=" << loc.byte_length << "\n"
              << "ttl_ms=" << lease_ttl_ms << "\n";
-        return BroadcastShardMutation(*shards_[s], "/v1/block/register", body.str());
+        return SendShardMutation(*topo, s, "/v1/block/register", body.str());
     }
 
-    // Partitions batch across consistent-hash master shards & uses compact `@H` node-grouped
-    // wire encoding (cutting wire payload size by ~65% at 1000+ node scale!).
     Status BatchRegisterBlocks(std::span<const BlockRegistration> items,
                                std::uint32_t lease_ttl_ms) override {
         if (items.empty()) return Status::Ok();
@@ -171,10 +204,11 @@ public:
             return RegisterBlock(items[0].key, items[0].loc, lease_ttl_ms);
         }
 
-        std::vector<std::vector<const BlockRegistration*>> per_shard(shards_.size());
+        auto topo = GetTopology();
+        std::vector<std::vector<const BlockRegistration*>> per_shard(topo->shards.size());
         std::size_t touched = 0;
         for (const auto& item : items) {
-            const std::size_t s = ShardForKey(item.key);
+            const std::size_t s = topo->ShardForKey(item.key);
             if (per_shard[s].empty()) ++touched;
             per_shard[s].push_back(&item);
         }
@@ -196,11 +230,11 @@ public:
                 body << it->key.ToHex() << "\t" << it->loc.remote_addr << "\t"
                      << it->loc.rkey << "\t" << it->loc.byte_length << "\n";
             }
-            return BroadcastShardMutation(*shards_[s], "/v1/block/batch_register", body.str());
+            return SendShardMutation(*topo, s, "/v1/block/batch_register", body.str());
         };
 
         if (touched <= 1) {
-            for (std::size_t s = 0; s < shards_.size(); ++s) {
+            for (std::size_t s = 0; s < topo->shards.size(); ++s) {
                 if (!per_shard[s].empty()) return send_shard(s);
             }
             return Status::Ok();
@@ -208,7 +242,7 @@ public:
 
         std::vector<std::future<Status>> futs;
         futs.reserve(touched);
-        for (std::size_t s = 0; s < shards_.size(); ++s) {
+        for (std::size_t s = 0; s < topo->shards.size(); ++s) {
             if (per_shard[s].empty()) continue;
             futs.push_back(std::async(std::launch::async, [&, s] { return send_shard(s); }));
         }
@@ -222,7 +256,8 @@ public:
 
     Status RegisterPrefixSegment(const PrefixSegmentRegistration& seg,
                                  std::uint32_t lease_ttl_ms) override {
-        const std::size_t s = ShardForKey(seg.head_key);
+        auto topo = GetTopology();
+        const std::size_t s = topo->ShardForKey(seg.head_key);
         std::ostringstream body;
         body << "head_key=" << seg.head_key.ToHex() << "\n"
              << "tail_key=" << seg.tail_key.ToHex() << "\n"
@@ -235,31 +270,33 @@ public:
              << "rkey=" << seg.base_loc.rkey << "\n"
              << "byte_length=" << seg.base_loc.byte_length << "\n"
              << "ttl_ms=" << lease_ttl_ms << "\n";
-        return BroadcastShardMutation(*shards_[s], "/v1/segment/register", body.str());
+        return SendShardMutation(*topo, s, "/v1/segment/register", body.str());
     }
 
     Status UnregisterPrefixSegment(const BlockKey& head_key,
                                    const BlockKey& tail_key,
                                    const std::string& node_id) override {
-        const std::size_t s = ShardForKey(head_key);
+        auto topo = GetTopology();
+        const std::size_t s = topo->ShardForKey(head_key);
         std::ostringstream body;
         body << "head_key=" << head_key.ToHex() << "\n"
              << "tail_key=" << tail_key.ToHex() << "\n"
              << "node_id=" << node_id << "\n";
-        return BroadcastShardMutation(*shards_[s], "/v1/segment/unregister", body.str());
+        return SendShardMutation(*topo, s, "/v1/segment/unregister", body.str());
     }
 
     StatusOr<std::vector<PrefixSegmentRegistration>> LookupPrefixSegment(
         const BlockKey& head_key,
         const BlockKey& tail_key,
         std::uint32_t block_count) override {
-        const std::size_t s = ShardForKey(head_key);
+        auto topo = GetTopology();
+        const std::size_t s = topo->ShardForKey(head_key);
         std::ostringstream body;
         body << "head_key=" << head_key.ToHex() << "\n"
              << "tail_key=" << tail_key.ToHex() << "\n"
              << "block_count=" << block_count << "\n";
 
-        auto r = RequestShardWithFailover(*shards_[s], "POST", "/v1/segment/lookup", body.str());
+        auto r = RequestShardWithFailover(*topo, s, "POST", "/v1/segment/lookup", body.str());
         if (!r.ok()) return r.status();
         if (r.value().status_code != 200) {
             return Status::IoError("kvcache-master segment lookup returned HTTP " +
@@ -295,11 +332,12 @@ public:
     }
 
     Status UnregisterBlock(const BlockKey& key, const std::string& node_id) override {
-        const std::size_t s = ShardForKey(key);
+        auto topo = GetTopology();
+        const std::size_t s = topo->ShardForKey(key);
         std::ostringstream body;
         body << "key=" << key.ToHex() << "\n"
              << "node_id=" << node_id << "\n";
-        return BroadcastShardMutation(*shards_[s], "/v1/block/unregister", body.str());
+        return SendShardMutation(*topo, s, "/v1/block/unregister", body.str());
     }
 
     Status BatchUnregisterBlocks(std::span<const BlockKey> keys,
@@ -307,17 +345,18 @@ public:
         if (keys.empty()) return Status::Ok();
         if (keys.size() == 1) return UnregisterBlock(keys[0], node_id);
 
-        std::vector<std::vector<const BlockKey*>> per_shard(shards_.size());
+        auto topo = GetTopology();
+        std::vector<std::vector<const BlockKey*>> per_shard(topo->shards.size());
         for (const auto& k : keys) {
-            per_shard[ShardForKey(k)].push_back(&k);
+            per_shard[topo->ShardForKey(k)].push_back(&k);
         }
         Status first_err = Status::Ok();
-        for (std::size_t s = 0; s < shards_.size(); ++s) {
+        for (std::size_t s = 0; s < topo->shards.size(); ++s) {
             if (per_shard[s].empty()) continue;
             std::ostringstream body;
             body << "node_id=" << node_id << "\n";
             for (const auto* k : per_shard[s]) body << k->ToHex() << "\n";
-            Status st = BroadcastShardMutation(*shards_[s], "/v1/block/batch_unregister", body.str());
+            Status st = SendShardMutation(*topo, s, "/v1/block/batch_unregister", body.str());
             if (!st.ok() && first_err.ok()) first_err = st;
         }
         return first_err;
@@ -334,10 +373,11 @@ public:
         std::span<const BlockKey> keys) override {
         if (keys.empty()) return std::vector<std::vector<RemoteBlockLocation>>{};
 
-        std::vector<std::vector<std::size_t>> shard_orig_indices(shards_.size());
+        auto topo = GetTopology();
+        std::vector<std::vector<std::size_t>> shard_orig_indices(topo->shards.size());
         std::size_t touched = 0;
         for (std::size_t i = 0; i < keys.size(); ++i) {
-            const std::size_t s = ShardForKey(keys[i]);
+            const std::size_t s = topo->ShardForKey(keys[i]);
             if (shard_orig_indices[s].empty()) ++touched;
             shard_orig_indices[s].push_back(i);
         }
@@ -348,7 +388,7 @@ public:
             for (std::size_t idx : shard_orig_indices[s]) {
                 body << keys[idx].ToHex() << "\n";
             }
-            auto r = RequestShardWithFailover(*shards_[s], "POST", "/v1/block/lookup", body.str());
+            auto r = RequestShardWithFailover(*topo, s, "POST", "/v1/block/lookup", body.str());
             if (!r.ok()) return r.status();
             if (r.value().status_code != 200) {
                 return Status::IoError("kvcache-master lookup returned HTTP " +
@@ -368,7 +408,7 @@ public:
 
         std::vector<std::vector<RemoteBlockLocation>> out(keys.size());
         if (touched == 1) {
-            for (std::size_t s = 0; s < shards_.size(); ++s) {
+            for (std::size_t s = 0; s < topo->shards.size(); ++s) {
                 if (shard_orig_indices[s].empty()) continue;
                 auto sub_or = query_shard(s);
                 if (!sub_or.ok()) return sub_or.status();
@@ -384,7 +424,7 @@ public:
                               std::future<StatusOr<std::vector<std::vector<RemoteBlockLocation>>>>>>
             futs;
         futs.reserve(touched);
-        for (std::size_t s = 0; s < shards_.size(); ++s) {
+        for (std::size_t s = 0; s < topo->shards.size(); ++s) {
             if (shard_orig_indices[s].empty()) continue;
             futs.emplace_back(
                 s, std::async(std::launch::async, [&, s] { return query_shard(s); }));
@@ -401,9 +441,9 @@ public:
         return out;
     }
 
-    // Node liveness heartbeats & leaves broadcast to all master shards (lightweight O(K)).
     Status SendHeartbeat(const NodeRoutingProfile& profile,
                          std::uint32_t lease_ttl_ms) override {
+        auto topo = GetTopology();
         std::ostringstream body;
         body << "node_id=" << profile.node_id << "\n"
              << "endpoint=" << profile.endpoint << "\n"
@@ -411,32 +451,35 @@ public:
              << "ttl_ms=" << lease_ttl_ms << "\n";
         const std::string payload = body.str();
         Status first_err = Status::Ok();
-        for (auto& sg : shards_) {
-            Status s = BroadcastShardMutation(*sg, "/v1/node/heartbeat", payload);
-            if (!s.ok() && first_err.ok()) first_err = s;
+        for (std::size_t s = 0; s < topo->shards.size(); ++s) {
+            Status st = SendShardMutation(*topo, s, "/v1/node/heartbeat", payload);
+            if (!st.ok() && first_err.ok()) first_err = st;
         }
         return first_err;
     }
 
     Status NodeLeave(const std::string& node_id) override {
+        auto topo = GetTopology();
         const std::string payload = "node_id=" + node_id + "\n";
         Status first_err = Status::Ok();
-        for (auto& sg : shards_) {
-            Status s = BroadcastShardMutation(*sg, "/v1/node/leave", payload);
-            if (!s.ok() && first_err.ok()) first_err = s;
+        for (std::size_t s = 0; s < topo->shards.size(); ++s) {
+            Status st = SendShardMutation(*topo, s, "/v1/node/leave", payload);
+            if (!st.ok() && first_err.ok()) first_err = st;
         }
         return first_err;
     }
 
     StatusOr<RoutingDecision> RoutePrefix(std::span<const BlockKey> prefix_keys) override {
-        if (shards_.size() == 1) {
-            return RouteSingleShard(*shards_[0], prefix_keys);
+        auto topo = GetTopology();
+        if (topo->shards.size() == 1) {
+            return RouteSingleShard(*topo, 0, prefix_keys);
         }
-        return RouteMultiShard(prefix_keys);
+        return RouteMultiShard(*topo, prefix_keys);
     }
 
 private:
     struct ShardGroup {
+        mutable std::mutex rep_mu;
         std::vector<ParsedMaster> replicas;
         std::atomic<std::size_t> active_idx{0};
     };
@@ -449,34 +492,119 @@ private:
         }
     };
 
-    void BuildConsistentHashRing() {
-        ring_.clear();
-        ring_.reserve(shards_.size() * kVirtualNodesPerShard);
-        for (std::size_t s = 0; s < shards_.size(); ++s) {
+    struct TopologyView {
+        std::uint64_t config_epoch = 1;
+        std::vector<std::shared_ptr<ShardGroup>> shards;
+        std::vector<RingPoint> ring;
+
+        std::size_t ShardForKey(const BlockKey& key) const noexcept {
+            if (shards.size() <= 1) return 0;
+            const std::uint64_t h = SplitMix64(key.FastHash64());
+            auto it = std::lower_bound(
+                ring.begin(), ring.end(), RingPoint{h, 0},
+                [](const RingPoint& a, const RingPoint& b) { return a.hash < b.hash; });
+            if (it == ring.end()) it = ring.begin();
+            return it->shard_idx;
+        }
+    };
+
+    void InstallTopologyLocked(std::vector<std::vector<ParsedMaster>> shard_topologies,
+                               std::uint64_t epoch) {
+        auto view = std::make_shared<TopologyView>();
+        view->config_epoch = epoch;
+        if (shard_topologies.empty()) {
+            shard_topologies.emplace_back();
+        }
+        view->shards.reserve(shard_topologies.size());
+        for (auto& reps : shard_topologies) {
+            auto sg = std::make_shared<ShardGroup>();
+            sg->replicas = std::move(reps);
+            view->shards.push_back(std::move(sg));
+        }
+        view->ring.reserve(view->shards.size() * kVirtualNodesPerShard);
+        for (std::size_t s = 0; s < view->shards.size(); ++s) {
             for (std::size_t v = 0; v < kVirtualNodesPerShard; ++v) {
                 const std::uint64_t seed = (static_cast<std::uint64_t>(s) << 32) | v;
-                ring_.push_back(RingPoint{SplitMix64(seed), s});
+                view->ring.push_back(RingPoint{SplitMix64(seed), s});
             }
         }
-        std::sort(ring_.begin(), ring_.end());
+        std::sort(view->ring.begin(), view->ring.end());
+        current_topo_ = std::move(view);
     }
 
-    std::size_t ShardForKey(const BlockKey& key) const noexcept {
-        if (shards_.size() <= 1) return 0;
-        const std::uint64_t h = SplitMix64(key.FastHash64());
-        auto it = std::lower_bound(
-            ring_.begin(), ring_.end(), RingPoint{h, 0},
-            [](const RingPoint& a, const RingPoint& b) { return a.hash < b.hash; });
-        if (it == ring_.end()) it = ring_.begin();
-        return it->shard_idx;
+    void MaybeRefreshFromCoordinator(bool force) {
+        if (!coordinator_) return;
+        const std::uint64_t now = SteadyMs();
+        if (!force) {
+            const std::uint64_t prev = last_refresh_ms_.load(std::memory_order_relaxed);
+            if (now < prev + 250) return;
+            std::uint64_t expected = prev;
+            if (!last_refresh_ms_.compare_exchange_strong(expected, now, std::memory_order_relaxed)) {
+                return;
+            }
+        } else {
+            last_refresh_ms_.store(now, std::memory_order_relaxed);
+        }
+
+        auto ct_or = coordinator_->FetchTopology();
+        if (!ct_or.ok()) return;
+        const auto& ct = ct_or.value();
+
+        std::vector<std::vector<ParsedMaster>> new_shards(std::max<std::uint32_t>(1u, ct.num_shards));
+        for (std::size_t i = 0; i < ct.shard_leaders.size() && i < new_shards.size(); ++i) {
+            ParsedMaster pm;
+            if (!ct.shard_leaders[i].empty() && ParseSingleEndpoint(ct.shard_leaders[i], &pm)) {
+                new_shards[i].push_back(std::move(pm));
+            }
+        }
+
+        std::lock_guard<std::mutex> lk(topo_mu_);
+        bool changed = !current_topo_ ||
+                       (ct.config_epoch != current_topo_->config_epoch) ||
+                       (new_shards.size() != current_topo_->shards.size());
+        if (!changed && current_topo_) {
+            for (std::size_t i = 0; i < new_shards.size(); ++i) {
+                std::lock_guard<std::mutex> rlk(current_topo_->shards[i]->rep_mu);
+                const auto& cur_reps = current_topo_->shards[i]->replicas;
+                if (new_shards[i].empty()) continue;
+                if (cur_reps.empty() || cur_reps[0].host_header != new_shards[i][0].host_header) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (changed) {
+            InstallTopologyLocked(std::move(new_shards), ct.config_epoch);
+        }
     }
 
-    StatusOr<RoutingDecision> RouteSingleShard(ShardGroup& sg,
+    std::shared_ptr<TopologyView> GetTopology() {
+        if (coordinator_) {
+            MaybeRefreshFromCoordinator(/*force=*/false);
+        }
+        std::lock_guard<std::mutex> lk(topo_mu_);
+        return current_topo_;
+    }
+
+    static void PromoteRedirectedLeader(ShardGroup& sg, const ParsedMaster& target) {
+        std::lock_guard<std::mutex> lk(sg.rep_mu);
+        for (std::size_t i = 0; i < sg.replicas.size(); ++i) {
+            if (sg.replicas[i].host_header == target.host_header) {
+                sg.active_idx.store(i, std::memory_order_relaxed);
+                return;
+            }
+        }
+        sg.replicas.insert(sg.replicas.begin(), target);
+        sg.active_idx.store(0, std::memory_order_relaxed);
+    }
+
+    StatusOr<RoutingDecision> RouteSingleShard(const TopologyView& topo,
+                                               std::size_t shard_idx,
                                                std::span<const BlockKey> prefix_keys) {
         std::ostringstream body;
         for (const auto& k : prefix_keys) body << k.ToHex() << "\n";
 
-        auto r = RequestShardWithFailover(sg, "POST", "/v1/route", body.str());
+        auto r = RequestShardWithFailover(topo, shard_idx, "POST", "/v1/route", body.str());
         if (!r.ok()) return r.status();
         if (r.value().status_code == 503) {
             return Status::Unavailable("no live inference nodes in kvcache-master");
@@ -502,13 +630,12 @@ private:
         return dec;
     }
 
-    // Exact cross-shard contiguous prefix routing when BlockKeys are hashed across K master shards!
-    StatusOr<RoutingDecision> RouteMultiShard(std::span<const BlockKey> prefix_keys) {
-        // 1. Fetch live cluster nodes & load factors from any reachable shard.
+    StatusOr<RoutingDecision> RouteMultiShard(const TopologyView& topo,
+                                              std::span<const BlockKey> prefix_keys) {
         std::optional<HttpReply> nodes_rep;
         Status last_err = Status::Unavailable("all kvcache-master shards unreachable");
-        for (auto& sg : shards_) {
-            auto r = RequestShardWithFailover(*sg, "GET", "/v1/nodes", "");
+        for (std::size_t s = 0; s < topo.shards.size(); ++s) {
+            auto r = RequestShardWithFailover(topo, s, "GET", "/v1/nodes", "");
             if (r.ok() && r.value().status_code == 200) {
                 nodes_rep = std::move(r.value());
                 break;
@@ -547,7 +674,6 @@ private:
             return Status::Unavailable("no live inference nodes in sharded kvcache-master");
         }
 
-        // 2. Also check if full prefix is registered as a compressed PrefixSegment!
         if (prefix_keys.size() > 1) {
             auto segs_or = LookupPrefixSegment(
                 prefix_keys.front(),
@@ -568,7 +694,6 @@ private:
             }
         }
 
-        // 3. Parallel cross-shard BatchLookup to score contiguous block-by-block prefix hits.
         if (!prefix_keys.empty()) {
             auto locs_or = BatchLookup(prefix_keys);
             if (locs_or.ok()) {
@@ -705,6 +830,7 @@ private:
             std::size_t hdr_end = std::string::npos;
             std::size_t content_len = 0;
             bool recv_err = false;
+            std::string hdrs;
 
             while (hdr_end == std::string::npos || raw.size() < hdr_end + 4 + content_len) {
                 const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
@@ -716,10 +842,9 @@ private:
                 if (hdr_end == std::string::npos) {
                     hdr_end = raw.find("\r\n\r\n");
                     if (hdr_end != std::string::npos) {
-                        const std::string hdrs = raw.substr(0, hdr_end);
-                        auto pos = hdrs.find("Content-Length:");
-                        if (pos == std::string::npos) pos = hdrs.find("content-length:");
-                        if (pos != std::string::npos) content_len = std::stoull(hdrs.substr(pos + 15));
+                        hdrs = raw.substr(0, hdr_end);
+                        const std::string clen_str = ExtractHttpHeader(hdrs, "content-length");
+                        if (!clen_str.empty()) content_len = std::stoull(clen_str);
                     }
                 }
             }
@@ -737,51 +862,133 @@ private:
             }
             HttpReply reply;
             reply.status_code = std::stoi(raw.substr(sp1 + 1, 3));
+            reply.redirect_location = ExtractHttpHeader(hdrs, "location");
+            const std::string ep_str = ExtractHttpHeader(hdrs, "x-kvcache-epoch");
+            if (!ep_str.empty()) reply.remote_epoch = std::stoull(ep_str);
             reply.body = raw.substr(hdr_end + 4, content_len);
             return reply;
         }
         return Status::Unavailable("kvcache-master request failed");
     }
 
-    Status BroadcastShardMutation(ShardGroup& sg,
-                                  const std::string& uri,
-                                  const std::string& body) {
+    Status SendShardMutation(const TopologyView& topo,
+                             std::size_t shard_idx,
+                             const std::string& uri,
+                             const std::string& body) {
+        if (coordinator_) {
+            auto r = RequestShardWithFailover(topo, shard_idx, "POST", uri, body);
+            if (!r.ok()) return r.status();
+            if (r.value().status_code == 200) return Status::Ok();
+            return Status::Unavailable("kvcache-master leader rejected mutation with HTTP " +
+                                       std::to_string(r.value().status_code));
+        }
+
+        ShardGroup& sg = *topo.shards[shard_idx];
+        std::vector<ParsedMaster> reps;
+        {
+            std::lock_guard<std::mutex> lk(sg.rep_mu);
+            reps = sg.replicas;
+        }
+
         bool any_ok = false;
         Status last_err = Status::Unavailable("no replicas configured in shard");
-        for (const auto& rep : sg.replicas) {
+        for (const auto& rep : reps) {
             auto r = RequestSingle(rep, "POST", uri, body);
-            if (r.ok() && r.value().status_code == 200) {
-                any_ok = true;
-            } else if (!r.ok()) {
-                last_err = r.status();
+            if (r.ok()) {
+                if (r.value().status_code == 200) {
+                    any_ok = true;
+                } else if (r.value().status_code == 307 && !r.value().redirect_location.empty()) {
+                    ParsedMaster target;
+                    if (ParseSingleEndpoint(r.value().redirect_location, &target)) {
+                        PromoteRedirectedLeader(sg, target);
+                        auto r2 = RequestSingle(target, "POST", uri, body);
+                        if (r2.ok() && r2.value().status_code == 200) {
+                            any_ok = true;
+                            continue;
+                        }
+                    }
+                    last_err = Status::Unavailable("HTTP 307 redirect not resolved");
+                } else {
+                    last_err = Status::IoError("HTTP " + std::to_string(r.value().status_code));
+                }
             } else {
-                last_err = Status::IoError("HTTP " + std::to_string(r.value().status_code));
+                last_err = r.status();
             }
         }
         return any_ok ? Status::Ok() : last_err;
     }
 
-    StatusOr<HttpReply> RequestShardWithFailover(ShardGroup& sg,
+    StatusOr<HttpReply> RequestShardWithFailover(const TopologyView& topo,
+                                                 std::size_t shard_idx,
                                                  const std::string& method,
                                                  const std::string& uri,
                                                  const std::string& body) {
-        const std::size_t start = sg.active_idx.load(std::memory_order_relaxed);
-        Status last_err = Status::Unavailable("all replicas in kvcache-master shard unreachable");
-        for (std::size_t off = 0; off < sg.replicas.size(); ++off) {
-            const std::size_t idx = (start + off) % sg.replicas.size();
-            auto r = RequestSingle(sg.replicas[idx], method, uri, body);
-            if (r.ok()) {
-                if (off > 0) sg.active_idx.store(idx, std::memory_order_relaxed);
+        for (int refresh_attempt = 0; refresh_attempt < 2; ++refresh_attempt) {
+            std::shared_ptr<ShardGroup> sg_ptr;
+            if (refresh_attempt == 0) {
+                sg_ptr = topo.shards[shard_idx];
+            } else {
+                if (!coordinator_) break;
+                MaybeRefreshFromCoordinator(/*force=*/true);
+                auto latest = GetTopology();
+                if (shard_idx >= latest->shards.size()) break;
+                sg_ptr = latest->shards[shard_idx];
+            }
+
+            std::vector<ParsedMaster> reps;
+            {
+                std::lock_guard<std::mutex> lk(sg_ptr->rep_mu);
+                reps = sg_ptr->replicas;
+            }
+            if (reps.empty() && coordinator_ && refresh_attempt == 0) {
+                continue;
+            }
+
+            const std::size_t start = sg_ptr->active_idx.load(std::memory_order_relaxed);
+            Status last_err = Status::Unavailable("all replicas in kvcache-master shard unreachable");
+            for (std::size_t off = 0; off < reps.size(); ++off) {
+                const std::size_t idx = (start + off) % reps.size();
+                auto r = RequestSingle(reps[idx], method, uri, body);
+                if (!r.ok()) {
+                    last_err = r.status();
+                    continue;
+                }
+                if (r.value().remote_epoch > topo.config_epoch && coordinator_) {
+                    MaybeRefreshFromCoordinator(/*force=*/true);
+                }
+                if (r.value().status_code == 307 && !r.value().redirect_location.empty()) {
+                    ParsedMaster redirected;
+                    if (ParseSingleEndpoint(r.value().redirect_location, &redirected)) {
+                        PromoteRedirectedLeader(*sg_ptr, redirected);
+                        auto r2 = RequestSingle(redirected, method, uri, body);
+                        if (r2.ok() && r2.value().status_code != 307 &&
+                            !(coordinator_ && r2.value().status_code == 503 &&
+                              r2.value().body.find("fenced_") != std::string::npos)) {
+                            return r2;
+                        }
+                    }
+                    last_err = Status::Unavailable("redirected leader unavailable");
+                    continue;
+                }
+                if (r.value().status_code == 503 &&
+                    r.value().body.find("fenced_") != std::string::npos) {
+                    last_err = Status::Unavailable("replica fenced (lease expired)");
+                    continue;
+                }
+                if (off > 0) sg_ptr->active_idx.store(idx, std::memory_order_relaxed);
                 return r;
             }
-            last_err = r.status();
+            if (!coordinator_) return last_err;
         }
-        return last_err;
+        return Status::Unavailable("no elected kvcache-master leader reachable for shard " +
+                                   std::to_string(shard_idx));
     }
 
-    std::vector<std::unique_ptr<ShardGroup>> shards_;
-    std::vector<RingPoint> ring_;
     std::uint32_t timeout_ms_;
+    std::shared_ptr<IMasterCoordinator> coordinator_;
+    mutable std::mutex topo_mu_;
+    std::shared_ptr<TopologyView> current_topo_;
+    std::atomic<std::uint64_t> last_refresh_ms_{0};
     std::mutex pool_mu_;
     std::unordered_map<std::string, std::vector<int>> conn_pool_;
 };
@@ -790,7 +997,33 @@ private:
 
 StatusOr<std::shared_ptr<IClusterDirectory>> CreateHttpClusterDirectory(
     const std::string& master_endpoint, std::uint32_t timeout_ms) {
-    auto shards = ParseShardedTopology(master_endpoint);
+    std::string trimmed = master_endpoint;
+    while (!trimmed.empty() && trimmed.front() == ' ') trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && trimmed.back() == ' ') trimmed.pop_back();
+
+    // Dynamic FStore KV / FHA Consensus Topology Discovery Mode!
+    if (trimmed.rfind("fstore-kv://", 0) == 0 || trimmed.rfind("fstore-fha://", 0) == 0) {
+        auto coord_or = CreateMasterCoordinator(trimmed);
+        if (!coord_or.ok()) return coord_or.status();
+        auto coord = std::move(coord_or).value();
+
+        auto topo_or = coord->FetchTopology();
+        if (!topo_or.ok()) return topo_or.status();
+        const auto& ct = topo_or.value();
+
+        std::vector<std::vector<ParsedMaster>> init_shards(std::max<std::uint32_t>(1u, ct.num_shards));
+        for (std::size_t i = 0; i < ct.shard_leaders.size() && i < init_shards.size(); ++i) {
+            ParsedMaster pm;
+            if (!ct.shard_leaders[i].empty() && ParseSingleEndpoint(ct.shard_leaders[i], &pm)) {
+                init_shards[i].push_back(std::move(pm));
+            }
+        }
+        return std::shared_ptr<IClusterDirectory>(
+            std::make_shared<HttpClusterDirectory>(
+                std::move(init_shards), timeout_ms, std::move(coord), ct.config_epoch));
+    }
+
+    auto shards = ParseShardedTopology(trimmed);
     if (shards.empty()) {
         return Status::InvalidArgument("invalid master_endpoint: " + master_endpoint);
     }

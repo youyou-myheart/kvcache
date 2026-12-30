@@ -23,6 +23,11 @@ void PrintUsage(const char* prog) {
               << "  --state-file=PATH        Snapshot persistence file path across restarts\n"
               << "  --peers=URL1,URL2        HA peer master endpoints for anti-entropy delta sync\n"
               << "  --sync-interval-ms=N     Background peer anti-entropy interval in ms (default: 500)\n"
+              << "  --coordinator=URI        FStore leader election URI (fstore-kv://... or fstore-fha://...)\n"
+              << "  --master-id=ID           Unique master instance ID for consensus election\n"
+              << "  --shard-id=N             Master shard index (default: 0)\n"
+              << "  --total-shards=K         Initial total master shards in cluster (default: 1)\n"
+              << "  --leader-ttl-ms=N        Consensus leader lease TTL in ms (default: 3000)\n"
               << "  --help                   Show this help message\n";
 }
 
@@ -73,6 +78,16 @@ int main(int argc, char** argv) {
             cfg.peer_endpoints = SplitCsvUrls(arg.substr(8));
         } else if (arg.rfind("--sync-interval-ms=", 0) == 0) {
             cfg.peer_sync_interval_ms = static_cast<std::uint32_t>(std::stoul(arg.substr(19)));
+        } else if (arg.rfind("--coordinator=", 0) == 0) {
+            cfg.coordinator_uri = arg.substr(14);
+        } else if (arg.rfind("--master-id=", 0) == 0) {
+            cfg.master_id = arg.substr(12);
+        } else if (arg.rfind("--shard-id=", 0) == 0) {
+            cfg.shard_id = static_cast<std::uint32_t>(std::stoul(arg.substr(11)));
+        } else if (arg.rfind("--total-shards=", 0) == 0) {
+            cfg.total_shards = static_cast<std::uint32_t>(std::stoul(arg.substr(15)));
+        } else if (arg.rfind("--leader-ttl-ms=", 0) == 0) {
+            cfg.leader_lease_ttl_ms = static_cast<std::uint32_t>(std::stoul(arg.substr(16)));
         }
     }
 

@@ -14,6 +14,7 @@
 #include <random>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -524,6 +525,160 @@ void TestMasterPeerAntiEntropyFullAndDeltaSyncConvergence() {
     std::cout << "[PASS] TestMasterPeerAntiEntropyFullAndDeltaSyncConvergence\n";
 }
 
+// 7. FStore FMeta KV Leader Election, Split-Brain Lease Fencing, 307 Redirect & Zero-IP Failover
+void TestFStoreKvLeaderElectionSplitBrainFencingAndZeroIpClientFailover() {
+    auto root = MakeTempDir("fstore_kv_election");
+    const std::string coord_uri = "fstore-kv://" + root.string();
+
+    DirectoryServerConfig cfg1;
+    cfg1.bind_host = "127.0.0.1";
+    cfg1.bind_port = 0;
+    cfg1.master_id = "master-node-1";
+    cfg1.coordinator_uri = coord_uri;
+    cfg1.leader_lease_ttl_ms = 320;
+    auto m1 = ClusterDirectoryServer::Start(cfg1).value();
+    CHECK(m1->IsLeader());
+    CHECK(m1->CurrentTerm() == 1);
+
+    DirectoryServerConfig cfg2;
+    cfg2.bind_host = "127.0.0.1";
+    cfg2.bind_port = 0;
+    cfg2.master_id = "master-node-2";
+    cfg2.coordinator_uri = coord_uri;
+    cfg2.leader_lease_ttl_ms = 320;
+    auto m2 = ClusterDirectoryServer::Start(cfg2).value();
+    CHECK(!m2->IsLeader());
+    CHECK(m2->CurrentLeaderEndpoint() == m1->Endpoint());
+
+    // Inference clients connect ONLY via `fstore-kv://...` (zero hardcoded master IPs!).
+    auto prefill = Client::Open(
+        "memory=8MiB;node_id=fkv-prefill;transport=rdma;master=" + coord_uri).value();
+    auto decode = Client::Open(
+        "memory=8MiB;node_id=fkv-decode;transport=rdma;master=" + coord_uri).value();
+
+    for (int i = 0; i < 8; ++i) {
+        CHECK(prefill->PutStr("fkv_blk_" + std::to_string(i),
+                              "fstore_kv_payload_" + std::to_string(i)).ok());
+    }
+    // Let standby m2 pull delta journal automatically from elected leader m1!
+    CHECK(m2->TickCoordinatorOnce().ok());
+
+    // Simulate ungraceful network partition / freeze on Leader m1 (no polite StepDown!):
+    m1->SetCoordinatorPaused(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+
+    // m1's local monotonic lease deadline MUST have expired -> split-brain auto-fenced!
+    CHECK(!m1->IsLeader());
+
+    // Standby m2 campaigns and wins Term 2!
+    CHECK(m2->TickCoordinatorOnce().ok());
+    CHECK(m2->IsLeader());
+    CHECK(m2->CurrentTerm() == 2);
+
+    // Stale client configured statically against old m1 endpoint gets fenced; once m1 reconnects
+    // to coordinator, m1 demotes cleanly and redirects (`HTTP 307`) transparently to m2!
+    m1->SetCoordinatorPaused(false);
+    CHECK(m1->TickCoordinatorOnce().ok());
+    CHECK(!m1->IsLeader());
+    CHECK(m1->CurrentLeaderEndpoint() == m2->Endpoint());
+
+    auto static_m1_dir = CreateHttpClusterDirectory(m1->Endpoint()).value();
+    const BlockKey probe_k = HashStringToBlockKey("fkv_blk_0");
+    // Follows HTTP 307 Location header from demoted m1 -> new leader m2 in 1 hop!
+    CHECK(static_m1_dir->Lookup(probe_k).value().size() == 1);
+
+    // Decode client (using fstore-kv:// auto-discovery) fetches all 8 blocks seamlessly via m2!
+    for (int i = 0; i < 8; ++i) {
+        Tier tier = Tier::kNone;
+        auto got = decode->GetStr("fkv_blk_" + std::to_string(i), &tier);
+        CHECK(got.ok());
+        CHECK(tier == Tier::kPeerL1);
+        CHECK(got.value() == "fstore_kv_payload_" + std::to_string(i));
+    }
+
+    prefill.reset();
+    decode.reset();
+    m2->Stop();
+    m1->Stop();
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::cout << "[PASS] TestFStoreKvLeaderElectionSplitBrainFencingAndZeroIpClientFailover\n";
+}
+
+// 8. FStore 5-Voter FHA Term Encoding & Live Online Master Shard Scaling (1 Shard -> 2 Shards)
+void TestFStoreFhaQuorumTermAndOnlineMasterShardElasticScaling() {
+    auto root = MakeTempDir("fstore_fha_scale");
+    const std::string fha_uri = "fstore-fha://" + root.string();
+
+    // Start cluster with 1 FHA-managed Master Shard (shard 0, epoch 1).
+    DirectoryServerConfig s0_cfg;
+    s0_cfg.bind_host = "127.0.0.1";
+    s0_cfg.bind_port = 0;
+    s0_cfg.master_id = "fha-s0-leader";
+    s0_cfg.shard_id = 0;
+    s0_cfg.total_shards = 1;
+    s0_cfg.coordinator_uri = fha_uri;
+    s0_cfg.leader_lease_ttl_ms = 2000;
+    auto s0 = ClusterDirectoryServer::Start(s0_cfg).value();
+    CHECK(s0->IsLeader());
+    CHECK(s0->ConfigEpoch() == 1);
+    // FHA encodes `(config_epoch << 32) | slot` into 64-bit fencing term!
+    CHECK((s0->CurrentTerm() >> 32) == 1);
+
+    auto client_dir = CreateHttpClusterDirectory(fha_uri).value();
+    CHECK(client_dir->NumShards() == 1);
+
+    // Online Scale-Out: boot Shard 1 Master with `shard_id = 1, total_shards = 2`!
+    DirectoryServerConfig s1_cfg;
+    s1_cfg.bind_host = "127.0.0.1";
+    s1_cfg.bind_port = 0;
+    s1_cfg.master_id = "fha-s1-leader";
+    s1_cfg.shard_id = 1;
+    s1_cfg.total_shards = 2;
+    s1_cfg.coordinator_uri = fha_uri;
+    s1_cfg.leader_lease_ttl_ms = 2000;
+    auto s1 = ClusterDirectoryServer::Start(s1_cfg).value();
+    CHECK(s1->IsLeader());
+    CHECK(s1->ConfigEpoch() == 2);
+    CHECK(s0->TickCoordinatorOnce().ok());
+    CHECK(s0->ConfigEpoch() == 2);
+
+    // Trigger client epoch discovery (via X-KVCache-Epoch: 2 header / topology refresh) without restart!
+    CHECK(client_dir->SendHeartbeat({"scale-gpu-0", "127.0.0.1:29000", 0.1}, 30000).ok());
+    CHECK(client_dir->NumShards() == 2);
+    // Re-broadcast heartbeat now that both shards are in the client's consistent-hash ring.
+    CHECK(client_dir->SendHeartbeat({"scale-gpu-0", "127.0.0.1:29000", 0.1}, 30000).ok());
+
+    std::vector<BlockRegistration> regs;
+    std::vector<BlockKey> keys;
+    for (int i = 0; i < 64; ++i) {
+        BlockRegistration br;
+        br.key = HashStringToBlockKey("fha_scaled_blk_" + std::to_string(i));
+        br.loc = {"scale-gpu-0", "127.0.0.1:29000", Tier::kL1Memory,
+                  0x10000ULL + static_cast<std::uint64_t>(i) * 4096ULL, 0x77, 4096, 0};
+        keys.push_back(br.key);
+        regs.push_back(std::move(br));
+    }
+    CHECK(client_dir->BatchRegisterBlocks(regs, 30000).ok());
+
+    // Both Shard 0 and Shard 1 MUST have received partitioned slices of the 64 blocks!
+    CHECK(s0->MutationSeq() > 1);
+    CHECK(s1->MutationSeq() > 1);
+
+    auto looked = client_dir->BatchLookup(keys).value();
+    CHECK(looked.size() == 64);
+    for (const auto& vec : looked) {
+        CHECK(vec.size() == 1);
+        CHECK(vec[0].node_id == "scale-gpu-0");
+    }
+
+    s1->Stop();
+    s0->Stop();
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::cout << "[PASS] TestFStoreFhaQuorumTermAndOnlineMasterShardElasticScaling\n";
+}
+
 }  // namespace
 
 int main() {
@@ -533,6 +688,8 @@ int main() {
     TestHybridMambaSwaWindowedCheckpointAndFallback();
     TestNonBlockingAsyncBatchGetAndCapiAsyncFuture();
     TestMasterPeerAntiEntropyFullAndDeltaSyncConvergence();
-    std::cout << "\nALL 6 v0.6 MAINSTREAM GAP-CLOSING ACCEPTANCE TESTS PASSED!\n";
+    TestFStoreKvLeaderElectionSplitBrainFencingAndZeroIpClientFailover();
+    TestFStoreFhaQuorumTermAndOnlineMasterShardElasticScaling();
+    std::cout << "\nALL 8 v0.6 MAINSTREAM & FSTORE-FHA CONSENSUS ACCEPTANCE TESTS PASSED!\n";
     return 0;
 }

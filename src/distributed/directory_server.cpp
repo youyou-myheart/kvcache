@@ -36,6 +36,13 @@ std::uint64_t NowMs() {
             .count());
 }
 
+std::uint64_t NowNs() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
 bool SendAll(int fd, const void* buf, std::size_t len) {
     const auto* p = static_cast<const std::uint8_t*>(buf);
     std::size_t done = 0;
@@ -154,7 +161,36 @@ struct ClusterDirectoryServer::Impl {
     std::atomic<std::uint64_t> routes_total{0};
     std::atomic<std::uint64_t> reaped_nodes_total{0};
     std::atomic<std::uint64_t> peer_syncs_total{0};
+    std::atomic<std::uint64_t> leader_transitions_total{0};
+    std::atomic<std::uint64_t> fenced_requests_total{0};
     std::atomic<std::uint64_t> rr_counter{0};
+
+    // FStore KV / FHA Consensus Leader Election & Nanosecond Lease-Window Fencing:
+    std::shared_ptr<IMasterCoordinator> coordinator;
+    std::string resolved_master_id;
+    std::atomic<bool> is_leader_flag{true};
+    std::atomic<std::uint64_t> lease_deadline_ns{std::numeric_limits<std::uint64_t>::max()};
+    std::atomic<std::uint64_t> current_term{0};
+    std::atomic<std::uint64_t> current_epoch{1};
+    std::atomic<bool> coord_paused{false};
+    mutable std::mutex leader_ep_mu;
+    std::string known_leader_endpoint;
+
+    std::mutex coord_loop_mu;
+    std::condition_variable coord_loop_cv;
+    bool coord_loop_stop = false;
+    std::thread coord_thread;
+
+    bool HasValidLeaderLease() const noexcept {
+        if (!coordinator) return true;
+        return is_leader_flag.load(std::memory_order_acquire) &&
+               (NowNs() < lease_deadline_ns.load(std::memory_order_acquire));
+    }
+
+    std::string GetKnownLeaderEndpoint() const {
+        std::lock_guard<std::mutex> lk(leader_ep_mu);
+        return known_leader_endpoint;
+    }
 
     // Master-to-Master Anti-Entropy Delta Journal & Peer Sync State:
     static constexpr std::size_t kMaxJournalEntries = 32768;
@@ -697,45 +733,94 @@ struct ClusterDirectoryServer::Impl {
         return raw.substr(hdr_end + 4);
     }
 
+    Status SyncSinglePeer(const std::string& peer, const std::string& self_ep) {
+        if (peer.empty() || peer == self_ep) return Status::Ok();
+        std::uint64_t since = 0;
+        {
+            std::lock_guard<std::mutex> lk(peer_sync_mu);
+            auto it = peer_cursors.find(peer);
+            if (it != peer_cursors.end()) since = it->second;
+        }
+
+        auto body_or = HttpGetSimple(peer, "/v1/sync/pull?since=" + std::to_string(since));
+        if (!body_or.ok()) return body_or.status();
+
+        std::uint64_t remote_seq = 0;
+        if (!ApplySyncPayload(body_or.value(), &remote_seq)) {
+            return Status::Corrupted("malformed sync payload from " + peer);
+        }
+        if (since > 0 && remote_seq < since) {
+            auto full_or = HttpGetSimple(peer, "/v1/sync/pull?since=0");
+            if (full_or.ok()) {
+                (void)ApplySyncPayload(full_or.value(), &remote_seq);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(peer_sync_mu);
+            peer_cursors[peer] = remote_seq;
+        }
+        peer_syncs_total.fetch_add(1, std::memory_order_relaxed);
+        return Status::Ok();
+    }
+
     Status SyncFromPeersOnce(const std::string& self_ep) {
-        if (cfg.peer_endpoints.empty()) return Status::Ok();
         Status last_err = Status::Ok();
         bool any_ok = false;
 
+        // If elected standby under FStore KV/FHA coordinator, automatically sync from active leader!
+        if (coordinator && !HasValidLeaderLease()) {
+            const std::string active_leader = GetKnownLeaderEndpoint();
+            if (!active_leader.empty() && active_leader != self_ep) {
+                Status s = SyncSinglePeer(active_leader, self_ep);
+                if (s.ok()) any_ok = true;
+                else last_err = s;
+            }
+        }
+
         for (const auto& peer : cfg.peer_endpoints) {
             if (peer.empty() || peer == self_ep) continue;
-            std::uint64_t since = 0;
-            {
-                std::lock_guard<std::mutex> lk(peer_sync_mu);
-                auto it = peer_cursors.find(peer);
-                if (it != peer_cursors.end()) since = it->second;
-            }
-
-            auto body_or = HttpGetSimple(peer, "/v1/sync/pull?since=" + std::to_string(since));
-            if (!body_or.ok()) {
-                last_err = body_or.status();
-                continue;
-            }
-            std::uint64_t remote_seq = 0;
-            if (!ApplySyncPayload(body_or.value(), &remote_seq)) {
-                last_err = Status::Corrupted("malformed sync payload from " + peer);
-                continue;
-            }
-            // If peer restarted with lower seq than our cursor, pull full snapshot immediately!
-            if (since > 0 && remote_seq < since) {
-                auto full_or = HttpGetSimple(peer, "/v1/sync/pull?since=0");
-                if (full_or.ok()) {
-                    (void)ApplySyncPayload(full_or.value(), &remote_seq);
-                }
-            }
-            {
-                std::lock_guard<std::mutex> lk(peer_sync_mu);
-                peer_cursors[peer] = remote_seq;
-            }
-            peer_syncs_total.fetch_add(1, std::memory_order_relaxed);
-            any_ok = true;
+            Status s = SyncSinglePeer(peer, self_ep);
+            if (s.ok()) any_ok = true;
+            else last_err = s;
         }
         return (any_ok || last_err.ok()) ? Status::Ok() : last_err;
+    }
+
+    Status TickCoordinatorOnce(const std::string& self_ep) {
+        if (!coordinator) return Status::Ok();
+        if (coord_paused.load(std::memory_order_acquire)) {
+            return Status::Unavailable("coordinator renewal paused");
+        }
+
+        auto lease_or = coordinator->CampaignOrRenew(
+            cfg.shard_id, cfg.total_shards, resolved_master_id, self_ep, cfg.leader_lease_ttl_ms);
+        if (!lease_or.ok()) {
+            // Do NOT extend lease_deadline_ns: once deadline passes, local reads/writes auto-fence!
+            return lease_or.status();
+        }
+        const auto& lease = lease_or.value();
+        current_epoch.store(lease.config_epoch, std::memory_order_release);
+        current_term.store(lease.term, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(leader_ep_mu);
+            known_leader_endpoint = lease.leader_endpoint;
+        }
+
+        if (lease.is_leader) {
+            const bool was_leader = is_leader_flag.load(std::memory_order_relaxed);
+            lease_deadline_ns.store(lease.lease_deadline_ns, std::memory_order_release);
+            is_leader_flag.store(true, std::memory_order_release);
+            if (!was_leader) {
+                leader_transitions_total.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            lease_deadline_ns.store(0, std::memory_order_release);
+            is_leader_flag.store(false, std::memory_order_release);
+            if (!lease.leader_endpoint.empty() && lease.leader_endpoint != self_ep) {
+                (void)SyncSinglePeer(lease.leader_endpoint, self_ep);
+            }
+        }
+        return Status::Ok();
     }
 
     struct ResolvedCompactItem {
@@ -792,12 +877,20 @@ struct ClusterDirectoryServer::Impl {
 
     std::string BuildHttpResponse(int status_code, const std::string& reason,
                                   const std::string& body,
-                                  bool keep_alive = false) {
+                                  bool keep_alive = false,
+                                  const std::string& extra_headers = {}) {
         std::ostringstream oss;
         oss << "HTTP/1.1 " << status_code << " " << reason << "\r\n"
             << "Content-Type: text/plain; charset=utf-8\r\n"
-            << "Content-Length: " << body.size() << "\r\n"
-            << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n\r\n"
+            << "Content-Length: " << body.size() << "\r\n";
+        if (coordinator) {
+            oss << "X-KVCache-Epoch: " << current_epoch.load(std::memory_order_relaxed) << "\r\n"
+                << "X-KVCache-Term: " << current_term.load(std::memory_order_relaxed) << "\r\n";
+        }
+        if (!extra_headers.empty()) {
+            oss << extra_headers;
+        }
+        oss << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n\r\n"
             << body;
         return oss.str();
     }
@@ -808,6 +901,19 @@ struct ClusterDirectoryServer::Impl {
                               bool keep_alive) {
         if (method == "GET" && uri == "/healthz") {
             return BuildHttpResponse(200, "OK", "ok\n", keep_alive);
+        }
+
+        if (method == "GET" && uri == "/v1/role") {
+            const bool leader = HasValidLeaderLease();
+            std::ostringstream out;
+            out << "role=" << (leader ? "leader" : "follower") << "\n"
+                << "master_id=" << resolved_master_id << "\n"
+                << "shard_id=" << cfg.shard_id << "\n"
+                << "epoch=" << current_epoch.load(std::memory_order_relaxed) << "\n"
+                << "term=" << current_term.load(std::memory_order_relaxed) << "\n"
+                << "leader_endpoint=" << GetKnownLeaderEndpoint() << "\n"
+                << "coordinator=" << (coordinator ? coordinator->ModeName() : "standalone") << "\n";
+            return BuildHttpResponse(200, "OK", out.str(), keep_alive);
         }
 
         if (method == "GET" && uri == "/metrics") {
@@ -882,7 +988,16 @@ struct ClusterDirectoryServer::Impl {
               << "kvcache_master_mutation_seq " << mutation_seq.load(std::memory_order_relaxed) << "\n"
               << "# HELP kvcache_master_peer_syncs_total Successful anti-entropy pulls from peer masters.\n"
               << "# TYPE kvcache_master_peer_syncs_total counter\n"
-              << "kvcache_master_peer_syncs_total " << peer_syncs_total.load(std::memory_order_relaxed) << "\n";
+              << "kvcache_master_peer_syncs_total " << peer_syncs_total.load(std::memory_order_relaxed) << "\n"
+              << "# HELP kvcache_master_is_leader 1 if holding valid consensus leader lease window, else 0.\n"
+              << "# TYPE kvcache_master_is_leader gauge\n"
+              << "kvcache_master_is_leader " << (HasValidLeaderLease() ? 1 : 0) << "\n"
+              << "# HELP kvcache_master_leader_term Current consensus election fencing term.\n"
+              << "# TYPE kvcache_master_leader_term gauge\n"
+              << "kvcache_master_leader_term " << current_term.load(std::memory_order_relaxed) << "\n"
+              << "# HELP kvcache_master_fenced_requests_total Requests rejected/redirected due to non-leader or expired lease.\n"
+              << "# TYPE kvcache_master_fenced_requests_total counter\n"
+              << "kvcache_master_fenced_requests_total " << fenced_requests_total.load(std::memory_order_relaxed) << "\n";
             return BuildHttpResponse(200, "OK", m.str(), keep_alive);
         }
 
@@ -893,6 +1008,24 @@ struct ClusterDirectoryServer::Impl {
                 since = std::stoull(uri.substr(qpos + 6));
             }
             return BuildHttpResponse(200, "OK", ExportSyncPayload(since), keep_alive);
+        }
+
+        // Nanosecond Lock-Free Consensus Lease-Window Fencing Gate:
+        // Rejects/redirects stale leaders (split-brain) and standby followers!
+        if (!HasValidLeaderLease()) {
+            fenced_requests_total.fetch_add(1, std::memory_order_relaxed);
+            const std::string self_ep =
+                "http://" + cfg.bind_host + ":" + std::to_string(actual_port);
+            const std::string leader_ep = GetKnownLeaderEndpoint();
+            if (!leader_ep.empty() && leader_ep != self_ep) {
+                return BuildHttpResponse(
+                    307, "Temporary Redirect",
+                    "not_leader\nleader=" + leader_ep + "\n",
+                    keep_alive,
+                    "Location: " + leader_ep + "\r\n");
+            }
+            return BuildHttpResponse(
+                503, "Service Unavailable", "fenced_no_valid_leader_lease\n", keep_alive);
         }
 
         if (method == "GET" && uri == "/v1/nodes") {
@@ -1545,6 +1678,17 @@ StatusOr<std::unique_ptr<ClusterDirectoryServer>> ClusterDirectoryServer::Start(
     const DirectoryServerConfig& cfg) {
     auto impl = std::make_unique<Impl>();
     impl->cfg = cfg;
+    if (cfg.coordinator) {
+        impl->coordinator = cfg.coordinator;
+    } else if (!cfg.coordinator_uri.empty()) {
+        auto c_or = CreateMasterCoordinator(cfg.coordinator_uri);
+        if (!c_or.ok()) return c_or.status();
+        impl->coordinator = std::move(c_or).value();
+    }
+    if (impl->coordinator) {
+        impl->is_leader_flag.store(false, std::memory_order_relaxed);
+        impl->lease_deadline_ns.store(0, std::memory_order_relaxed);
+    }
     impl->LoadStateSnapshot();
 
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -1574,13 +1718,36 @@ StatusOr<std::unique_ptr<ClusterDirectoryServer>> ClusterDirectoryServer::Start(
         impl->actual_port = ntohs(addr.sin_port);
     }
 
+    impl->resolved_master_id = cfg.master_id.empty()
+        ? ("master-" + std::to_string(::getpid()) + "-" + std::to_string(impl->actual_port))
+        : cfg.master_id;
+
+    const std::string self_ep =
+        "http://" + impl->cfg.bind_host + ":" + std::to_string(impl->actual_port);
+
     impl->listen_fd.store(fd, std::memory_order_release);
     impl->running.store(true, std::memory_order_release);
     impl->accept_thread = std::thread([raw = impl.get()] { raw->AcceptLoop(); });
 
+    if (impl->coordinator) {
+        (void)impl->TickCoordinatorOnce(self_ep);
+        const std::uint32_t tick_ms =
+            std::clamp<std::uint32_t>(impl->cfg.leader_lease_ttl_ms / 4, 40u, 250u);
+        impl->coord_thread = std::thread([raw = impl.get(), self_ep, tick_ms] {
+            while (true) {
+                {
+                    std::unique_lock<std::mutex> lk(raw->coord_loop_mu);
+                    raw->coord_loop_cv.wait_for(
+                        lk, std::chrono::milliseconds(tick_ms),
+                        [raw] { return raw->coord_loop_stop; });
+                    if (raw->coord_loop_stop) return;
+                }
+                (void)raw->TickCoordinatorOnce(self_ep);
+            }
+        });
+    }
+
     if (!impl->cfg.peer_endpoints.empty() && impl->cfg.peer_sync_interval_ms > 0) {
-        const std::string self_ep =
-            "http://" + impl->cfg.bind_host + ":" + std::to_string(impl->actual_port);
         impl->peer_sync_thread = std::thread([raw = impl.get(), self_ep] {
             while (true) {
                 {
@@ -1610,12 +1777,59 @@ std::uint64_t ClusterDirectoryServer::MutationSeq() const noexcept {
     return impl_->mutation_seq.load(std::memory_order_acquire);
 }
 
+bool ClusterDirectoryServer::IsLeader() const noexcept {
+    return impl_->HasValidLeaderLease();
+}
+
+std::uint64_t ClusterDirectoryServer::CurrentTerm() const noexcept {
+    return impl_->current_term.load(std::memory_order_acquire);
+}
+
+std::uint64_t ClusterDirectoryServer::ConfigEpoch() const noexcept {
+    return impl_->current_epoch.load(std::memory_order_acquire);
+}
+
+std::string ClusterDirectoryServer::CurrentLeaderEndpoint() const {
+    if (impl_->HasValidLeaderLease()) return Endpoint();
+    return impl_->GetKnownLeaderEndpoint();
+}
+
+Status ClusterDirectoryServer::StepDown() {
+    impl_->is_leader_flag.store(false, std::memory_order_release);
+    impl_->lease_deadline_ns.store(0, std::memory_order_release);
+    if (impl_->coordinator) {
+        return impl_->coordinator->StepDown(impl_->cfg.shard_id, impl_->resolved_master_id);
+    }
+    return Status::Ok();
+}
+
+Status ClusterDirectoryServer::TickCoordinatorOnce() {
+    return impl_->TickCoordinatorOnce(Endpoint());
+}
+
+void ClusterDirectoryServer::SetCoordinatorPaused(bool paused) noexcept {
+    impl_->coord_paused.store(paused, std::memory_order_release);
+}
+
 Status ClusterDirectoryServer::SyncFromPeersOnce() {
     return impl_->SyncFromPeersOnce(Endpoint());
 }
 
 void ClusterDirectoryServer::Stop() {
     if (!impl_) return;
+    {
+        std::lock_guard<std::mutex> lk(impl_->coord_loop_mu);
+        impl_->coord_loop_stop = true;
+    }
+    impl_->coord_loop_cv.notify_all();
+    if (impl_->coord_thread.joinable()) {
+        impl_->coord_thread.join();
+    }
+    if (impl_->coordinator && !impl_->coord_paused.load(std::memory_order_relaxed)) {
+        impl_->is_leader_flag.store(false, std::memory_order_release);
+        impl_->lease_deadline_ns.store(0, std::memory_order_release);
+        (void)impl_->coordinator->StepDown(impl_->cfg.shard_id, impl_->resolved_master_id);
+    }
     {
         std::lock_guard<std::mutex> lk(impl_->peer_sync_mu);
         impl_->peer_sync_stop = true;
